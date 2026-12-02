@@ -1,0 +1,343 @@
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Code-Sphere-Development/HomeSphere/sdk/go/pluginsdk"
+)
+
+const (
+	// failuresBeforeUnavailable: a failed poll (three datagram attempts
+	// each) keeps the last values until this many in a row have failed.
+	failuresBeforeUnavailable = 2
+	// roundTimeout bounds one poll.
+	roundTimeout = 60 * time.Second
+	// commandTimeout bounds a command; the core waits 10 seconds for it.
+	commandTimeout = 9 * time.Second
+)
+
+// sink is what the plugin reports to (the SDK client).
+type sink interface {
+	UpsertDevice(pluginsdk.Device) error
+	RemoveDevice(extID string) error
+	StateWithReason(extCapID string, avail pluginsdk.Availability, reason string, reported any) error
+	Logf(level, format string, args ...any)
+}
+
+// guardedSink keeps the token out of everything that is sent to the core:
+// log lines, texts of states. Nothing of the plugin puts the token there on
+// purpose; this is the net below.
+type guardedSink struct {
+	sink
+	secrets []string // forms of the token to remove
+}
+
+func newGuardedSink(s sink, t token) *guardedSink {
+	h := hex.EncodeToString(t[:])
+	return &guardedSink{sink: s, secrets: []string{h, strings.ToUpper(h)}}
+}
+
+func (g *guardedSink) clean(s string) string {
+	for _, sec := range g.secrets {
+		s = strings.ReplaceAll(s, sec, "[token]")
+	}
+	return s
+}
+
+func (g *guardedSink) Logf(level, format string, args ...any) {
+	// Format here, then clean: an argument may carry the token.
+	g.sink.Logf(level, "%s", g.clean(fmt.Sprintf(format, args...)))
+}
+
+func (g *guardedSink) StateWithReason(id string, avail pluginsdk.Availability, reason string, reported any) error {
+	if reported != nil {
+		if b, err := json.Marshal(reported); err == nil {
+			if c := g.clean(string(b)); c != string(b) {
+				var m any
+				if json.Unmarshal([]byte(c), &m) == nil {
+					reported = m
+				}
+			}
+		}
+	}
+	return g.sink.StateWithReason(id, avail, g.clean(reason), reported)
+}
+
+// runner serves one vacuum: it connects, reports the device, polls and
+// carries out commands.
+type runner struct {
+	cfg    config
+	locale string
+	out    *guardedSink
+	mk     func() *client // makes a fresh client (new session) for the configured address
+	cli    *client
+	prevID string // device reported before a configuration change; removed if another vacuum answers now
+
+	refresh chan struct{} // asks the loop to poll now
+
+	mu        sync.Mutex // everything below
+	connected bool       // device known and reported
+	extID     string     // external device ID (decimal miIO device ID)
+	prof      profile
+	rf        refs
+	info      deviceInfo
+	specs     map[string]capSpec // by external capability ID
+	order     []string
+	sent      map[string]string // external capability ID -> last report ("" = nothing sent / unknown)
+	fails     int
+	kind      string // outcome class of the last round, for one warning per change
+	lastErr   string
+	lastOK    time.Time
+}
+
+func newRunner(cfg config, locale string, out sink, mk func() *client, prevID string) *runner {
+	return &runner{cfg: cfg, locale: locale, out: newGuardedSink(out, cfg.Token), mk: mk, cli: mk(), prevID: prevID,
+		refresh: make(chan struct{}, 1), sent: map[string]string{}}
+}
+
+func capID(extID, key string) string { return extID + "-" + key }
+
+// poke asks the loop to poll now; it never blocks.
+func (r *runner) poke() {
+	select {
+	case r.refresh <- struct{}{}:
+	default:
+	}
+}
+
+// classify reduces an error to a class for the "one warning per change"
+// rule and a reason for the capabilities' availability.
+func classify(err error) (kind, reason string) {
+	var de *deviceError
+	switch {
+	case errors.Is(err, errTimeout):
+		return "unreachable", pluginsdk.ReasonNoResponse
+	case errors.Is(err, errDeviceChanged):
+		return "device_changed", "device_changed"
+	case errors.As(err, &de):
+		return "device_error", "device_error"
+	}
+	return "error", pluginsdk.ReasonNoResponse
+}
+
+// connect learns the device: handshake (ID), model and firmware from
+// miIO.info; it picks the model's mapping and reports the device.
+func (r *runner) connect(ctx context.Context) error {
+	info, err := getInfo(ctx, r.cli)
+	if err != nil {
+		return err
+	}
+	id := r.cli.DeviceID()
+	if id == 0 {
+		return errors.New("the device sent no device ID")
+	}
+	prof := profileFor(info.Model)
+	ext := strconv.FormatUint(uint64(id), 10)
+	specs := prof.specs(r.locale, info)
+
+	dev := pluginsdk.Device{ExternalID: ext, Name: r.cfg.Name, Manufacturer: "Dreame", Model: info.Model,
+		Identifiers: []pluginsdk.Identifier{{Kind: "ip", Value: r.cfg.Host}}}
+	if mac := strings.ToLower(strings.TrimSpace(info.MAC)); mac != "" {
+		dev.Identifiers = append(dev.Identifiers, pluginsdk.Identifier{Kind: "mac", Value: mac})
+	}
+	byID := map[string]capSpec{}
+	var order []string
+	for _, s := range specs {
+		s.cap.ExternalID = capID(ext, s.cap.Key)
+		dev.Capabilities = append(dev.Capabilities, s.cap)
+		byID[s.cap.ExternalID] = s
+		order = append(order, s.cap.ExternalID)
+	}
+	if err := r.out.UpsertDevice(dev); err != nil {
+		return err
+	}
+	if r.prevID != "" && r.prevID != ext {
+		if err := r.out.RemoveDevice(r.prevID); err != nil {
+			r.out.Logf("warn", "removing the previous device failed: %v", err)
+		}
+	}
+	r.prevID = ""
+	r.mu.Lock()
+	r.connected, r.extID, r.prof, r.rf, r.info = true, ext, prof, prof.refs(), info
+	r.specs, r.order, r.sent = byID, order, map[string]string{}
+	r.mu.Unlock()
+	if !prof.known {
+		r.out.Logf("info", "model %q is not in the mapping table: only the basic functions are offered", info.Model)
+	}
+	return nil
+}
+
+// round connects if needed and polls once, reporting what changed.
+func (r *runner) round(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, roundTimeout)
+	defer cancel()
+	err := r.poll(ctx)
+	r.note(err)
+	if err != nil {
+		if ctx.Err() != nil {
+			return // shutting down
+		}
+		r.mu.Lock()
+		r.fails++
+		fails, connected := r.fails, r.connected
+		r.mu.Unlock()
+		_, reason := classify(err)
+		if errors.Is(err, errDeviceChanged) {
+			// Another vacuum answers at the address: start over with a new
+			// handshake (new ID, new device).
+			r.mu.Lock()
+			r.connected, r.prevID = false, r.extID
+			r.cli = r.mk()
+			r.mu.Unlock()
+			r.markUnavailable(reason)
+		} else if connected && fails >= failuresBeforeUnavailable {
+			r.markUnavailable(reason)
+		}
+		return
+	}
+	r.mu.Lock()
+	r.fails = 0
+	r.mu.Unlock()
+}
+
+// note records the outcome of a round: the status, and one log line per
+// change (a warning when it goes wrong, an info when it is back).
+func (r *runner) note(err error) {
+	kind := "ok"
+	if err != nil {
+		kind, _ = classify(err)
+	}
+	r.mu.Lock()
+	prev := r.kind
+	r.kind = kind
+	if err != nil {
+		r.lastErr = err.Error()
+	} else {
+		r.lastErr, r.lastOK = "", time.Now()
+	}
+	r.mu.Unlock()
+	if kind == prev {
+		return
+	}
+	if err != nil {
+		r.out.Logf("warn", "Dreame vacuum: %v", err)
+	} else if prev != "" {
+		r.out.Logf("info", "Dreame vacuum reachable again")
+	}
+}
+
+func (r *runner) poll(ctx context.Context) error {
+	r.mu.Lock()
+	connected, cli := r.connected, r.cli
+	r.mu.Unlock()
+	if !connected {
+		if err := r.connect(ctx); err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	list := r.rf.readList()
+	r.mu.Unlock()
+	vals, err := getProperties(ctx, cli, list)
+	if err != nil {
+		return err
+	}
+	r.report(vals)
+	return nil
+}
+
+// report sends the state of every capability whose report changed.
+func (r *runner) report(vals values) {
+	r.mu.Lock()
+	order, specs := r.order, r.specs
+	r.mu.Unlock()
+	for _, id := range order {
+		s := specs[id]
+		st, ok := s.state(vals)
+		if !ok {
+			r.send(id, pluginsdk.Unavailable, "no_value", nil)
+			continue
+		}
+		r.send(id, pluginsdk.Available, "", st)
+	}
+}
+
+// send reports one capability if it differs from what was reported last.
+func (r *runner) send(id string, avail pluginsdk.Availability, reason string, st map[string]any) {
+	key := string(avail) + "|" + reason
+	if st != nil {
+		b, _ := json.Marshal(st)
+		key += "|" + string(b)
+	}
+	r.mu.Lock()
+	if r.sent[id] == key {
+		r.mu.Unlock()
+		return
+	}
+	r.sent[id] = key
+	r.mu.Unlock()
+	var rep any
+	if st != nil {
+		rep = st
+	}
+	if err := r.out.StateWithReason(id, avail, reason, rep); err != nil {
+		r.mu.Lock()
+		delete(r.sent, id) // try again with the next poll
+		r.mu.Unlock()
+	}
+}
+
+// markUnavailable reports every capability as unavailable with the reason.
+func (r *runner) markUnavailable(reason string) {
+	r.mu.Lock()
+	order := r.order
+	r.mu.Unlock()
+	for _, id := range order {
+		r.send(id, pluginsdk.Unavailable, reason, nil)
+	}
+}
+
+// run polls until ctx ends; every is the polling interval. A refresh
+// request polls at once.
+func (r *runner) run(ctx context.Context, every time.Duration) {
+	r.round(ctx)
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		case <-r.refresh:
+		}
+		r.round(ctx)
+	}
+}
+
+// status is what the status action tells; it never contains the host or
+// the token.
+func (r *runner) status() map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]any{"configured": true, "connected": r.connected && r.kind == "ok", "last_error": r.lastErr}
+	if r.connected {
+		out["device_id"] = r.extID
+		out["model"] = r.info.Model
+		out["mapping"] = "generic"
+		if r.prof.known {
+			out["mapping"] = "table"
+		}
+	}
+	if !r.lastOK.IsZero() {
+		out["last_ok"] = r.lastOK.UTC().Format(time.RFC3339)
+	}
+	return out
+}
