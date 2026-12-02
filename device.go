@@ -22,6 +22,8 @@ const (
 	roundTimeout = 60 * time.Second
 	// commandTimeout bounds a command; the core waits 10 seconds for it.
 	commandTimeout = 9 * time.Second
+	// relocateEvery is the shortest time between two searches for a moved vacuum.
+	relocateEvery = time.Minute
 )
 
 // sink is what the plugin reports to (the SDK client).
@@ -74,12 +76,16 @@ func (g *guardedSink) StateWithReason(id string, avail pluginsdk.Availability, r
 // runner serves one vacuum: it connects, reports the device, polls and
 // carries out commands.
 type runner struct {
-	cfg    config
-	locale string
-	out    *guardedSink
-	mk     func() *client // makes a fresh client (new session) for the configured address
-	cli    *client
-	prevID string // device reported before a configuration change; removed if another vacuum answers now
+	cfg      config
+	locale   string
+	out      *guardedSink
+	mk       func(host string) *client                            // makes a fresh client (new session) for an address
+	wantID   uint32                                               // the device ID this runner serves (0: whichever answers, the legacy config)
+	find     func(ctx context.Context, did uint32) (string, bool) // looks a device up by ID on the network (hello broadcast)
+	moved    func(did uint32, host string)                        // tells where a device now lives
+	lastFind time.Time
+	cli      *client
+	prevID   string // device reported before a configuration change; removed if another vacuum answers now
 
 	refresh chan struct{} // asks the loop to poll now
 
@@ -98,8 +104,8 @@ type runner struct {
 	lastOK    time.Time
 }
 
-func newRunner(cfg config, locale string, out sink, mk func() *client, prevID string) *runner {
-	return &runner{cfg: cfg, locale: locale, out: newGuardedSink(out, cfg.Token), mk: mk, cli: mk(), prevID: prevID,
+func newRunner(cfg config, wantID uint32, locale string, out sink, mk func(host string) *client, prevID string) *runner {
+	return &runner{cfg: cfg, wantID: wantID, locale: locale, out: newGuardedSink(out, cfg.Token), mk: mk, cli: mk(cfg.Host), prevID: prevID,
 		refresh: make(chan struct{}, 1), sent: map[string]string{}}
 }
 
@@ -190,15 +196,23 @@ func (r *runner) round(ctx context.Context) {
 		fails, connected := r.fails, r.connected
 		r.mu.Unlock()
 		_, reason := classify(err)
-		if errors.Is(err, errDeviceChanged) {
+		switch {
+		case r.wantID != 0 && (errors.Is(err, errDeviceChanged) || (fails >= failuresBeforeUnavailable && unreachableKind(err))):
+			// A vacuum added by ID: its address may have changed (DHCP), or
+			// another device has it now. Look it up by ID.
+			if connected && fails >= failuresBeforeUnavailable {
+				r.markUnavailable(reason)
+			}
+			r.relocate(ctx)
+		case errors.Is(err, errDeviceChanged):
 			// Another vacuum answers at the address: start over with a new
 			// handshake (new ID, new device).
 			r.mu.Lock()
 			r.connected, r.prevID = false, r.extID
-			r.cli = r.mk()
+			r.cli = r.mk(r.cfg.Host)
 			r.mu.Unlock()
 			r.markUnavailable(reason)
-		} else if connected && fails >= failuresBeforeUnavailable {
+		case connected && fails >= failuresBeforeUnavailable:
 			r.markUnavailable(reason)
 		}
 		return
@@ -206,6 +220,50 @@ func (r *runner) round(ctx context.Context) {
 	r.mu.Lock()
 	r.fails = 0
 	r.mu.Unlock()
+}
+
+// unreachableKind says whether err means the address does not answer (as
+// opposed to the device refusing something).
+func unreachableKind(err error) bool {
+	kind, _ := classify(err)
+	return kind == "unreachable" || kind == "error"
+}
+
+// relocate looks the device up by its ID with the hello broadcast (at most
+// once a minute) and, if it answers from another address, switches to that
+// address and tells the owner so it can be stored.
+func (r *runner) relocate(ctx context.Context) {
+	if r.find == nil || r.wantID == 0 {
+		return
+	}
+	r.mu.Lock()
+	if !r.lastFind.IsZero() && time.Since(r.lastFind) < relocateEvery {
+		r.mu.Unlock()
+		return
+	}
+	r.lastFind = time.Now()
+	host := r.cfg.Host
+	r.mu.Unlock()
+	ip, ok := r.find(ctx, r.wantID)
+	if !ok || ip == host {
+		return
+	}
+	r.mu.Lock()
+	r.cfg.Host = ip
+	r.cli = r.mk(ip)
+	r.fails = 0
+	r.mu.Unlock()
+	r.out.Logf("info", "Dreame vacuum %d found at a new address", r.wantID)
+	if r.moved != nil {
+		r.moved(r.wantID, ip)
+	}
+}
+
+// host is the address the runner currently talks to.
+func (r *runner) host() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cfg.Host
 }
 
 // note records the outcome of a round: the status, and one log line per
@@ -340,4 +398,18 @@ func (r *runner) status() map[string]any {
 		out["last_ok"] = r.lastOK.UTC().Format(time.RFC3339)
 	}
 	return out
+}
+
+// deviceID is the external device ID ("" before the first contact).
+func (r *runner) deviceID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.extID
+}
+
+func (r *runner) hasCapability(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.specs[id]
+	return ok
 }

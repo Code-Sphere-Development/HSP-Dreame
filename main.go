@@ -6,28 +6,50 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Code-Sphere-Development/HomeSphere/sdk/go/pluginsdk"
 )
 
+// slot is a running vacuum: its runner and the configuration it was
+// started with.
+type slot struct {
+	r    *runner
+	cfg  config
+	want uint32 // device ID (0 for the single device of the plugin configuration)
+	stop context.CancelFunc
+}
+
+const legacyKey = "legacy" // the slot of the flat configuration fields
+
 type handler struct {
-	mu         sync.Mutex
-	out        sink
-	ctx        context.Context
-	cfg        config
-	configured bool
-	dev        *runner
-	stop       context.CancelFunc // of the polling loop
-	locale     string             // system language from Welcome ("" means German)
+	mu          sync.Mutex
+	out         sink
+	ctx         context.Context
+	locale      string // system language from Welcome ("" means German)
+	poll        int    // poll_seconds
+	legacy      *config
+	entries     []vacuumEntry    // the vacuums added in the UI (devices.json)
+	slots       map[string]*slot // by device ID, or legacyKey
+	dataDir     string
+	cloud       map[string]*cloudSession
+	pendingPrev string
 
 	// Seams (zero values select the real ones).
-	port      int           // UDP port instead of 54321
-	timeout   time.Duration // per datagram attempt
+	port      int            // UDP port instead of 54321
+	ports     map[uint32]int // port per device ID (tests with several fakes)
+	timeout   time.Duration  // per datagram attempt
 	attempts  int
 	pollEvery time.Duration // instead of poll_seconds
 	manual    bool          // no polling loop: tests call round themselves
+	targets   func() []*net.UDPAddr
+	scanWait  time.Duration
+	xiaomi    *xiaomiClient
 }
 
 func main() { pluginsdk.Run("dreame", &handler{}) }
@@ -39,29 +61,59 @@ func (h *handler) Start(ctx context.Context, c *pluginsdk.Client, raw json.RawMe
 	return h.start(ctx, c, raw)
 }
 
-// start returns at once: the first contact with the vacuum happens in the
-// background, so the plugin is Ready even while the vacuum is unreachable.
-// Without a valid configuration nothing is sent.
+// start returns at once: the first contact with the vacuums happens in the
+// background, so the plugin is Ready even while they are unreachable.
 func (h *handler) start(ctx context.Context, out sink, raw json.RawMessage) error {
 	h.mu.Lock()
 	h.out, h.ctx = out, ctx
+	if h.dataDir == "" {
+		h.dataDir = os.Getenv(pluginsdk.EnvData)
+	}
+	h.poll = defaultPollSeconds
+	h.slots = map[string]*slot{}
+	h.cloud = map[string]*cloudSession{}
+	entries, err := store{h.dataDir}.load()
+	if err != nil {
+		out.Logf("warn", "Dreame plugin: the saved vacuums cannot be read: %v", err)
+	}
+	h.entries = entries
 	h.mu.Unlock()
 	cfg, err := parseConfig(raw)
 	if err != nil {
-		out.Logf("warn", "Dreame plugin not configured: %v", err)
-		return nil
+		out.Logf("warn", "Dreame plugin configuration invalid: %v", err)
 	}
-	h.begin(cfg)
+	h.mu.Lock()
+	h.applyConfig(cfg, err == nil)
+	h.rebuildLocked()
+	h.mu.Unlock()
 	return nil
 }
 
-func (h *handler) clientFactory(cfg config) func() *client {
-	return func() *client {
+// applyConfig takes the flat configuration: poll interval and, if host and
+// token are set, the single legacy device.
+func (h *handler) applyConfig(cfg config, ok bool) {
+	h.legacy = nil
+	if !ok {
+		return
+	}
+	h.poll = cfg.PollSeconds
+	if cfg.Host != "" {
+		c := cfg
+		h.legacy = &c
+	}
+}
+
+func (h *handler) clientFactory(cfg config, want uint32) func(host string) *client {
+	return func(host string) *client {
 		port := miioPort
 		if h.port != 0 {
 			port = h.port
 		}
-		c := newClient(cfg.Host, port, cfg.Token)
+		if p, ok := h.ports[want]; ok {
+			port = p
+		}
+		c := newClient(host, port, cfg.Token)
+		c.deviceID = want // a hello from another device is then a different device
 		if h.timeout > 0 {
 			c.timeout = h.timeout
 		}
@@ -72,97 +124,200 @@ func (h *handler) clientFactory(cfg config) func() *client {
 	}
 }
 
-// begin (re)starts polling for cfg.
-func (h *handler) begin(cfg config) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.stop != nil {
-		h.stop()
-		h.stop = nil
+type wanted struct {
+	cfg  config
+	want uint32
+}
+
+// desiredLocked is what should run: the legacy device and the stored
+// vacuums; a stored vacuum with the legacy device's address or ID is
+// shadowed (the configuration wins).
+func (h *handler) desiredLocked() map[string]wanted {
+	out := map[string]wanted{}
+	legacyDID := ""
+	if h.legacy != nil {
+		out[legacyKey] = wanted{cfg: *h.legacy}
+		if s := h.slots[legacyKey]; s != nil {
+			legacyDID = s.r.deviceID()
+		}
 	}
+	for _, e := range h.entries {
+		if h.legacy != nil && (e.Host == h.legacy.Host || (legacyDID != "" && e.DID == legacyDID)) {
+			continue
+		}
+		tok, err := parseToken(e.Token)
+		did, ok := parseDID(e.DID)
+		if err != nil || !ok {
+			continue
+		}
+		out[e.DID] = wanted{cfg: config{Name: e.Name, Host: e.Host, Token: tok, PollSeconds: h.poll}, want: did}
+	}
+	return out
+}
+
+// rebuildLocked starts, restarts and stops the runners to match the
+// desired set. h.mu is held.
+func (h *handler) rebuildLocked() {
+	want := h.desiredLocked()
+	for k, s := range h.slots {
+		w, ok := want[k]
+		if ok && w.cfg == s.cfg && w.want == s.want {
+			continue
+		}
+		s.stop()
+		delete(h.slots, k)
+		if k == legacyKey {
+			if ok {
+				h.pendingPrev = s.r.deviceID() // a changed vacuum replaces the reported device
+			} else {
+				s.r.markUnavailable("not_configured")
+			}
+		}
+	}
+	keys := make([]string, 0, len(want))
+	for k := range want {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if h.slots[k] != nil {
+			continue
+		}
+		h.startLocked(k, want[k])
+	}
+}
+
+func (h *handler) startLocked(key string, w wanted) {
 	prev := ""
-	if h.dev != nil {
-		h.dev.mu.Lock()
-		prev = h.dev.extID
-		h.dev.mu.Unlock()
+	if key == legacyKey {
+		prev, h.pendingPrev = h.pendingPrev, ""
 	}
-	h.cfg, h.configured = cfg, true
-	h.dev = newRunner(cfg, h.locale, h.out, h.clientFactory(cfg), prev)
+	r := newRunner(w.cfg, w.want, h.locale, h.out, h.clientFactory(w.cfg, w.want), prev)
+	r.find = h.findByID
+	r.moved = h.deviceMoved
+	sl := &slot{r: r, cfg: w.cfg, want: w.want, stop: func() {}}
+	h.slots[key] = sl
 	if h.manual {
 		return
 	}
 	rctx, cancel := context.WithCancel(h.ctx)
-	h.stop = cancel
+	sl.stop = cancel
 	every := h.pollEvery
 	if every == 0 {
-		every = cfg.pollEvery()
+		every = w.cfg.pollEvery()
 	}
-	go h.dev.run(rctx, every)
+	go r.run(rctx, every)
 }
 
-// unconfigure stops polling; the capabilities become unavailable.
-func (h *handler) unconfigure() {
+// findByID is the runners' way to look a vacuum up on the network.
+func (h *handler) findByID(ctx context.Context, did uint32) (string, bool) {
+	found, err := helloScan(ctx, h.scanTargets(), h.scanDuration())
+	if err != nil {
+		return "", false
+	}
+	for _, f := range found {
+		if f.DID == did {
+			return f.IP, true
+		}
+	}
+	return "", false
+}
+
+func (h *handler) scanTargets() []*net.UDPAddr {
+	if h.targets != nil {
+		return h.targets()
+	}
+	port := miioPort
+	if h.port != 0 {
+		port = h.port
+	}
+	return broadcastTargets(port)
+}
+
+func (h *handler) scanDuration() time.Duration {
+	if h.scanWait > 0 {
+		return h.scanWait
+	}
+	return 3 * time.Second
+}
+
+// deviceMoved stores a vacuum's new address.
+func (h *handler) deviceMoved(did uint32, host string) {
+	key := formatDID(did)
 	h.mu.Lock()
-	if h.stop != nil {
-		h.stop()
-		h.stop = nil
+	defer h.mu.Unlock()
+	for i := range h.entries {
+		if h.entries[i].DID == key {
+			h.entries[i].Host = host
+			if err := (store{h.dataDir}).save(h.entries); err != nil {
+				h.out.Logf("warn", "saving the new address failed: %v", err)
+			}
+		}
 	}
-	r := h.dev
-	h.dev, h.configured = nil, false
-	h.mu.Unlock()
-	if r != nil {
-		r.markUnavailable("not_configured")
+	if s := h.slots[key]; s != nil {
+		s.cfg.Host = host
 	}
 }
 
-// ConfigChanged applies a new configuration: polling restarts with a new
-// client (and so a new address or token).
+// ConfigChanged applies a new configuration.
 func (h *handler) ConfigChanged(_ context.Context, raw json.RawMessage) error {
 	cfg, err := parseConfig(raw)
-	if err != nil {
-		h.unconfigure()
-		return err
-	}
 	h.mu.Lock()
-	same := h.configured && h.cfg == cfg
-	h.mu.Unlock()
-	if !same {
-		h.begin(cfg)
+	defer h.mu.Unlock()
+	h.poll = defaultPollSeconds
+	h.applyConfig(cfg, err == nil)
+	h.rebuildLocked()
+	return err
+}
+
+// runner is the runner of the single device of the plugin configuration.
+func (h *handler) runner() *runner { return h.runnerFor(legacyKey) }
+
+func (h *handler) runnerFor(key string) *runner {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s := h.slots[key]; s != nil {
+		return s.r
 	}
 	return nil
 }
 
-func (h *handler) runner() *runner {
+func (h *handler) runners() []*runner {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.dev
+	keys := make([]string, 0, len(h.slots))
+	for k := range h.slots {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*runner, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, h.slots[k].r)
+	}
+	return out
 }
 
 func (h *handler) Command(ctx context.Context, extCapID, name string, args map[string]any) error {
-	r := h.runner()
-	if r == nil {
+	rs := h.runners()
+	for _, r := range rs {
+		if r.hasCapability(extCapID) {
+			return r.command(ctx, extCapID, name, args)
+		}
+	}
+	for _, r := range rs {
+		if id := r.deviceID(); id != "" && strings.HasPrefix(extCapID, id+"-") {
+			return r.command(ctx, extCapID, name, args)
+		}
+	}
+	if len(rs) == 0 {
 		return pluginsdk.ErrUnavailable
 	}
-	return r.command(ctx, extCapID, name, args)
-}
-
-// Action serves the admin actions "status" and "refresh".
-func (h *handler) Action(_ context.Context, action string, _ json.RawMessage) (json.RawMessage, error) {
-	r := h.runner()
-	switch action {
-	case "status":
-		if r == nil {
-			return json.Marshal(map[string]any{"configured": false, "connected": false})
+	for _, r := range rs {
+		if r.deviceID() == "" {
+			return pluginsdk.ErrUnavailable // not yet contacted: it may be this one
 		}
-		return json.Marshal(r.status())
-	case "refresh":
-		if r == nil {
-			return nil, pluginsdk.Errorf("not_configured", "the plugin is not configured")
-		}
-		r.poke()
-		return json.RawMessage(`{}`), nil
 	}
-	return nil, pluginsdk.Errorf("unknown_action", "unknown action %q", action)
+	return pluginsdk.Errorf("invalid_args", "unknown capability %q", extCapID)
 }
 
 func (h *handler) Snapshot(context.Context, string) ([]byte, string, error) {

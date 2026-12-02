@@ -1,9 +1,9 @@
 # HSP-Dreame
 
-Dreame-Saugroboter-Plugin für HomeSphere. Es steuert einen Dreame-Saugroboter **lokal** über das miIO-Protokoll (UDP, Port 54321) und
+Dreame-Saugroboter-Plugin für HomeSphere. Es steuert Dreame-Saugroboter **lokal** über das miIO-Protokoll (UDP, Port 54321) und
 die MIoT-Eigenschaften und -Aktionen des Modells: Zustand, Akku, Start, Pause, Stopp, Rückkehr zur Station, Orten, Saugstufe,
-Wassermenge, Verbrauchsteile und Zähler für Dashboards und Automationen. Plugin-ID: `dreame`. Das Plugin meldet sich bei **keiner Cloud**
-an (weder Xiaomi noch Dreame); es braucht nur die IP-Adresse und den Geräte-Token.
+Wassermenge, Verbrauchsteile und Zähler für Dashboards und Automationen. Plugin-ID: `dreame`. Hinzugefügt werden die Roboter über „Gerät hinzufügen“: per **Suche im Netzwerk** oder über das **Mi-Home-Konto** (einmalige Anmeldung,
+um IP-Adresse und Token zu lesen; das Passwort wird nicht gespeichert). Der laufende Betrieb braucht keine Cloud.
 
 > **Ungetestet am echten Gerät.** Die Tests laufen ausschließlich gegen Fakes auf Loopback (siehe unten). Die Zuordnung der
 > MIoT-Adressen stammt aus den öffentlichen MIoT-Spezifikationen der Modelle (miot-spec.org) und der Dokumentation der
@@ -12,7 +12,7 @@ an (weder Xiaomi noch Dreame); es braucht nur die IP-Adresse und den Geräte-Tok
 
 ## Was es kann
 
-Ein Gerät je Saugroboter, Kennung = miIO-Geräte-ID (bleibt auch bei neuer IP-Adresse gleich). Welche Funktionen ein Gerät hat, entscheidet die
+Ein Gerät je Saugroboter (beliebig viele), Kennung = miIO-Geräte-ID (bleibt auch bei neuer IP-Adresse gleich). Welche Funktionen ein Gerät hat, entscheidet die
 Modelltabelle (nächster Abschnitt); nur Funktionen, die das Modell laut Tabelle hat, werden angelegt.
 
 | In HomeSphere | Art | Herkunft (siid/piid) |
@@ -78,44 +78,81 @@ die übrigen Funktionen bleiben nutzbar.
 
 ## Einrichtung
 
-### Token beschaffen
+Saugroboter werden in HomeSphere über **„Gerät hinzufügen“ → Dreame-Saugroboter hinzufügen** angelegt, mehrere sind möglich. Man muss
+keine IP-Adresse kennen. Es gibt zwei Wege; beide enden im selben Speicher (`devices.json` im Datenordner des Plugins, Rechte `0600`),
+je Saugroboter ein Gerät (Kennung = miIO-Geräte-ID).
 
-miIO verschlüsselt jede Nachricht mit dem **Geräte-Token** (32 Hexzeichen). Das Plugin meldet sich bei keiner Cloud an; den Token muss man
-selbst beschaffen:
+### Weg 1: im Netzwerk suchen
 
-- Ist der Roboter in der App **Xiaomi Home / Mi Home** eingebunden, liest das Werkzeug
-  [Xiaomi-cloud-tokens-extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor) die Token der Geräte des eigenen Kontos
-  aus (es meldet sich mit dem eigenen Xiaomi-Konto an: das Werkzeug läuft auf dem eigenen Rechner, nicht im Plugin).
-- Ist der Roboter nur in der **Dreamehome**-App eingebunden, zeigt die App den Token nicht an. Die Dokumentation der Home-Assistant-Integration
-  [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) beschreibt den Weg für den lokalen Betrieb; die Ergebnisse hängen
-  vom Modell und der Firmware ab und wurden für dieses Plugin nicht geprüft.
-- Der Token ändert sich, wenn man den Roboter neu mit WLAN koppelt (Reset der Verbindung). Dann den neuen Token eintragen.
-- Liefert ein Werkzeug einen Token mit **96** Zeichen, ist er noch verschlüsselt; das Plugin braucht die entschlüsselte Fassung mit 32 Zeichen.
+Die Seite sendet eine miIO-Anfrage („Hello“, UDP 54321) als **Broadcast** in die privaten IPv4-Netze des Rechners, auf dem HomeSphere
+läuft (und an 255.255.255.255), und sammelt drei Sekunden lang die Antworten: IP-Adresse und Geräte-ID je Gerät. Mit „Übernehmen“ trägt man
+den **Geräte-Token** (32 Hexzeichen) und einen Namen ein; das Plugin prüft den Token, indem es das Gerät fragt (`miIO.info`; ein Gerät mit
+anderem Token antwortet nicht), liest das Modell und legt den Roboter an. Bereits hinzugefügte Geräte sind markiert und zeigen ihr Modell.
+Die Suche findet alle miIO-Geräte des Netzes; das Plugin nimmt nur Dreame-Saugroboter an (`dreame.vacuum.*`, auch `mova.vacuum.*` und
+`trouver.vacuum.*` mit dem allgemeinen Profil).
 
-Der Token ist ein Geheimnis: wer ihn kennt und im selben Netz sitzt, steuert den Roboter. Der Kern versiegelt das Feld; das Plugin gibt es
-nirgends aus.
+### Weg 2: mit Cloud-Konto anmelden
 
-### Konfigurieren
+Der Abschnitt „Mit Cloud-Konto anmelden“ meldet sich **einmalig** im Xiaomi-Konto an (Mi Home / Xiaomi Home; Region wählbar: Europa `de`,
+China `cn`, USA `us`, Singapur `sg`, Russland `ru`, Indien `i2`), liest die Dreame-Saugroboter des Kontos samt lokaler IP-Adresse und
+Token und listet sie auf; „Hinzufügen“ übernimmt einen davon, ohne dass man etwas tippt. Kennt die Cloud die lokale Adresse nicht, sucht das
+Plugin den Roboter über die Geräte-ID im Netz.
 
-Dem Roboter eine feste IP-Adresse geben (DHCP-Reservierung im Router), dann in der Verwaltung unter **Plugins → Dreame Saugroboter**:
+- Das **Passwort** wird nur für diese Anmeldung benutzt (als MD5-Wert, wie der Anmeldedienst es verlangt) und nirgends gespeichert, geloggt
+  oder zurückgegeben; auch die Sitzungsdaten der Anmeldung (`ssecurity`, `serviceToken`) werden nach dem Lesen der Geräteliste verworfen.
+- Die **Token** verlassen das Plugin nie: die Seite bekommt eine Sitzungskennung (im Speicher, zehn Minuten gültig) und schickt sie mit der
+  Geräte-ID zurück.
+- Verlangt Xiaomi eine Bestätigung (Zwei-Schritt-Prüfung oder Captcha), zeigt die Seite „Bitte in der Mi-Home-App oder im Browser bestätigen
+  und erneut anmelden“ mit dem Link, den Xiaomi liefert (nur `https` auf `xiaomi.com`/`mi.com`). Danach noch einmal anmelden.
+- Die Geräteliste kommt vom Endpunkt `home/device_list` des Kontos (Standard-Zuhause). Geräte aus geteilten Zuhause oder fremden Konten haben
+  oft keinen Token und sind dann nicht hinzufügbar.
+- Das Anmeldeverfahren ist das der Xiaomi-Cloud-Token-Werkzeuge (`serviceLogin`, `serviceLoginAuth2`, signierte, RC4-verschlüsselte
+  Anfrage); es ist nicht offiziell dokumentiert und kann sich ändern. Die Tests laufen nur gegen einen Fake der Endpunkte, nie gegen Xiaomi.
+- **Dreamehome-Cloud:** nicht unterstützt. Die Dreamehome-App führt die Geräte im Dreame-Konto, das keinen lokalen Token liefert; die
+  Geräte müssten zusätzlich in Mi Home eingebunden sein, oder man holt den Token mit einem Werkzeug (siehe unten) und nutzt Weg 1.
 
-- `name`: Anzeigename des Geräts (optional, Standard „Dreame“),
-- `host`: IPv4-Adresse oder Hostname des Roboters (ohne Port, ohne `http://`),
-- `token`: der Geräte-Token, 32 Hexzeichen (Feld mit Passwortschutz),
-- `poll_seconds`: Abfrageintervall in Sekunden, 5–3600, Standard 15.
+### Token ohne Cloud-Anmeldung
 
-Das Plugin braucht die Konfiguration eines **einzelnen** Roboters: der Kern versiegelt geheime Felder nur auf oberster Ebene der
-Konfiguration, nicht in Listen von Objekten. Für mehrere Roboter ist das ein Kern-Thema (siehe Grenzen).
+Für Weg 1 braucht man den Token von Hand. Ist der Roboter in **Xiaomi Home / Mi Home**, liest das Werkzeug
+[Xiaomi-cloud-tokens-extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor) die Token des eigenen Kontos aus (läuft auf
+dem eigenen Rechner). Bei Geräten nur in **Dreamehome** beschreibt die Dokumentation von
+[Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) den Weg; das hängt vom Modell ab und wurde hier nicht geprüft. Der Token
+ändert sich, wenn man den Roboter neu mit dem WLAN koppelt. Ein Token mit 96 Zeichen ist noch verschlüsselt; gebraucht wird die
+entschlüsselte Fassung mit 32 Zeichen. Der Token ist ein Geheimnis: wer ihn kennt und im selben Netz sitzt, steuert den Roboter.
 
-Beim Start meldet sich das Plugin sofort bereit; die erste Verbindung (Handshake, `miIO.info`) läuft im Hintergrund. Das Gerät erscheint in
-HomeSphere, sobald der Roboter geantwortet hat. Die Plugin-Aktionen (nur Administratoren) sind `status` (verbunden, Geräte-ID, Modell,
-ob die Modelltabelle greift, letzter Fehler, letzte erfolgreiche Abfrage; ohne Adresse und Token) und `refresh` (sofort abfragen).
+### Die Übersichtsseite
+
+Die Plugin-Seite „Dreame Saugroboter“ listet die Saugroboter sortiert nach Name mit Modell, IP-Adresse, Online-Zustand und „Token
+hinterlegt“ (der Token selbst wird nie angezeigt). „Entfernen“ (mit Rückfrage) löscht den Roboter und sein Gerät.
+
+### Ändert sich die IP-Adresse?
+
+Antwortet ein hinzugefügter Roboter unter seiner gespeicherten Adresse nicht mehr (DHCP hat sie geändert), sucht das Plugin ihn nach zwei
+fehlgeschlagenen Abfragen über seine Geräte-ID mit dem Hello-Broadcast (höchstens einmal pro Minute), wechselt zur neuen Adresse und
+speichert sie. Antwortet unter der Adresse ein anderes Gerät, wird es nicht als dieser Roboter gemeldet, sondern ebenso gesucht.
+
+### Plugin-Konfiguration
+
+Die Felder der Plugin-Konfiguration sind alle optional:
+
+- `poll_seconds`: Abfrageintervall in Sekunden, 5–3600, Standard 15 (gilt für alle Saugroboter),
+- `name`, `host`, `token`: **veraltet**, ein einzelner Saugroboter von Hand (Host und Token gehören zusammen). Er wird mit den hinzugefügten
+  Robotern zusammengeführt; bei gleicher Adresse oder Geräte-ID gewinnt die Konfiguration, der gespeicherte Eintrag ist dann „verdeckt“.
+  Ein so konfigurierter Roboter lässt sich in der Oberfläche nicht entfernen.
+
+Beim Start meldet sich das Plugin sofort bereit; die erste Verbindung (Handshake, `miIO.info`) läuft im Hintergrund, ein Gerät erscheint in
+HomeSphere, sobald der Roboter geantwortet hat. Die Plugin-Aktionen (alle nur Administratoren): `status` (Verbindungsstand je Roboter,
+ohne Adresse und Token), `refresh`, `list`, `remove`, `discover`, `add`, `cloud_login`, `add_cloud`.
 
 ### Netzwerk und Docker
 
-miIO läuft über UDP zur IP-Adresse des Roboters. In einem Docker-Container reicht das normale Bridge-Netz: der Container sendet an den Roboter,
-die Antwort findet über das Connection-Tracking des Hosts zurück, **Host-Netzwerk ist nicht nötig**. Voraussetzung ist, dass die IP des
-Roboters aus dem Container erreichbar ist; Firewalls und VLANs müssen UDP 54321 vom Kern zum Roboter und die Antworten zurück erlauben.
+- **Zugriff auf einen Roboter** (Abfragen, Befehle): miIO läuft über UDP zur IP-Adresse des Roboters. In einem Docker-Container reicht das
+  normale Bridge-Netz (die Antwort findet über das Connection-Tracking zurück).
+- **Suche per Broadcast** (Weg 1 und das Wiederfinden nach Adressänderung): Broadcasts bleiben im Bridge-Netz des Containers und erreichen das
+  Heimnetz nicht. Dafür braucht der Container **Host-Netzwerk** (`network_mode: host`). Ohne Host-Netzwerk bleibt die Suche leer; Weg 2
+  (Cloud) funktioniert trotzdem, ebenso das Hinzufügen mit bekannter IP-Adresse. Firewalls und VLANs müssen UDP 54321 zwischen Kern und
+  Roboter erlauben.
+- Dem Roboter besser eine feste Adresse geben (DHCP-Reservierung), auch wenn das Plugin ihn wiederfindet.
 
 ### Installation
 
@@ -144,15 +181,16 @@ Plattform (linux/amd64, linux/arm64 oder darwin/arm64 für die Entwicklung auf d
   starten) und keine Zurücksetzen-Aktionen für Verbrauchsteile; „Nicht stören“ ist nur ein Schalter.
 - **Kein Reinigungsmodus-Schalter** (Saugen/Wischen/beides): bei Modellen mit Wischstation ist er in 4/23 gepackt (siehe oben), bei den
   übrigen Modellen gibt es ihn nicht als eigene Eigenschaft.
-- **Ein Roboter je Plugin-Instanz.** Der Kern kann Geheimnisse in Listen von Objekten nicht versiegeln; für mehrere Roboter müsste der Kern das
-  können (oder das Plugin mehrfach installierbar sein).
+- **Die Token liegen im Klartext in `devices.json`** im Datenordner des Plugins (Rechte `0600`), nicht im versiegelten Konfigurationsspeicher
+  des Kerns; dieser kann Geheimnisse nur auf oberster Ebene der Konfiguration versiegeln, nicht in Listen. Die Datei ist Teil einer
+  Datensicherung des Datenordners.
 - **Nur lokal.** Roboter ohne lokale miIO-Schnittstelle oder Firmware, die sie sperrt, lassen sich nicht ansprechen; Geräte nur in der
   Cloud ebenso wenig.
 - Die Reihenfolge der Auswahl-Optionen ist die Reihenfolge der Stufen (leise bis Turbo).
 
 ## Sicherheit
 
-Der Token kommt aus der Konfiguration (versiegelt vom Kern) und wird nur zum Ableiten von Schlüssel und IV (MD5, wie das miIO-Protokoll es
+Der Token liegt in `devices.json` (Rechte `0600`, atomar geschrieben) oder, beim veralteten Einzelgerät, in der versiegelten Konfiguration, und wird nur zum Ableiten von Schlüssel und IV (MD5, wie das miIO-Protokoll es
 vorschreibt) und für die Prüfsumme verwendet. Er steht in keinem Fehlertext, Log, Zustand, Attribut oder in der Statusantwort; eine
 Schutzschicht entfernt ihn zusätzlich aus allem, was ans Log oder an den Kern geht. `miIO.info` wird nur auf Modell, Firmware, Hardware
 und MAC-Adresse gelesen (die Antwort enthält mehr, teils auch Zugangsdaten). Antworten mit falscher Prüfsumme werden verworfen.
@@ -177,10 +215,13 @@ use .
 replace github.com/Code-Sphere-Development/HomeSphere/sdk/go => /pfad/zu/HomeSphere/sdk/go
 ```
 
-Die Tests laufen gegen ein Fake-Gerät auf Loopback (`127.0.0.1`, UDP) und nie gegen einen echten Roboter oder eine Cloud. Sie prüfen unter
+Die Tests laufen gegen Fake-Geräte auf Loopback (`127.0.0.1`, UDP) und einen `httptest`-Fake der Xiaomi-Endpunkte, nie gegen einen echten
+Roboter oder die echte Cloud. Sie prüfen unter
 anderem Paketaufbau und Entschlüsselung gegen einen unabhängig (Python `hashlib` und `openssl`) berechneten Vektor, Handshake und Stempel,
 Zuordnung der Antworten über die Anfrage-ID, Wiederholungen, die JSON-Formen von `get_properties`, `set_properties` und `action`, die
-Modelltabelle samt Rückfall, die Zuordnung der Befehle zu siid/aiid, die Beschriftungen und dass der Token nirgends auftaucht.
+Modelltabelle samt Rückfall, die Zuordnung der Befehle zu siid/aiid, die Beschriftungen und dass Token und Passwort nirgends auftauchen, Hello-Broadcast-Suche, Cloud-Anmeldung samt Zwei-Schritt- und Falsch-Passwort-Zweig,
+RC4- und Signatur-Helfer gegen fest berechnete Vektoren, Hinzufügen, Entfernen, Speichern, mehrere Roboter und das Wiederfinden nach
+Adressänderung.
 
 Die Modelltabelle (`models.go`) entstand aus den veröffentlichten MIoT-Spezifikationen: je Modell die Dienste und Eigenschaften der
 Spezifikation gegen die Adressen, die das Plugin liest.

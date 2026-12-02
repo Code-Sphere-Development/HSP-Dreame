@@ -785,7 +785,7 @@ func TestInvalidConfigurationDoesNothing(t *testing.T) {
 	if h.runner() != nil {
 		t.Error("runner for an invalid configuration")
 	}
-	if logs := strings.Join(out.logLines(), "\n"); !strings.Contains(logs, "not configured") || strings.Contains(logs, "short") {
+	if logs := strings.Join(out.logLines(), "\n"); !strings.Contains(logs, "configuration invalid") || strings.Contains(logs, "short") {
 		t.Errorf("logs %q", logs)
 	}
 }
@@ -850,8 +850,8 @@ func TestPollingLoopRuns(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := h.ConfigChanged(ctx, json.RawMessage(`{}`)); err == nil {
-		t.Error("empty config accepted")
+	if err := h.ConfigChanged(ctx, json.RawMessage(`{}`)); err != nil {
+		t.Errorf("a configuration without a device is valid: %v", err)
 	}
 }
 

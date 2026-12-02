@@ -35,8 +35,8 @@ type schemaFile struct {
 func TestSchemaMatchesTheCode(t *testing.T) {
 	var s schemaFile
 	readJSON(t, "plugin/schema.json", &s)
-	if strings.Join(s.Required, ",") != "host,token" {
-		t.Errorf("required %v", s.Required)
+	if len(s.Required) != 0 {
+		t.Errorf("required %v: vacuums are added in the UI, the flat fields are optional", s.Required)
 	}
 	tok := s.Properties["token"]
 	if tok.Format != "password" {
@@ -87,6 +87,9 @@ func TestEveryTitleIsTranslated(t *testing.T) {
 			}
 		}
 		for k := range tr {
+			if strings.HasPrefix(k, "dreame.ui.") || strings.HasPrefix(k, "dreame.add.") || strings.HasPrefix(k, "dreame.err.") {
+				continue // texts of the UI page
+			}
 			found := false
 			for _, p := range s.Properties {
 				found = found || p.Title == k
@@ -104,16 +107,66 @@ func TestManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := string(b)
-	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.1.0\n",
+	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.2.0\n",
 		"protocol: 1\n", "executable: plugin-dreame", "config_schema: schema.json", "translations: i18n"} {
 		if !strings.Contains(m, want) {
 			t.Errorf("plugin.yaml lacks %q", want)
 		}
 	}
+	for _, want := range []string{"element: dreame-page", "element: dreame-add-page", "script: ui/dreame-page.js", "add_device:", "page: add",
+		"Dreame-Saugroboter hinzufügen", "Add a Dreame vacuum", "mdi:robot-vacuum"} {
+		if !strings.Contains(m, want) {
+			t.Errorf("plugin.yaml lacks %q", want)
+		}
+	}
 	// The actions the code serves are the ones declared, admin only.
-	for _, a := range []string{"status", "refresh"} {
+	for _, a := range []string{"status", "refresh", "list", "remove", "discover", "add", "cloud_login", "add_cloud"} {
 		if !strings.Contains(m, "id: "+a+", min: admin") {
 			t.Errorf("action %s is not declared admin-only", a)
+		}
+	}
+}
+
+// Every text key the page uses exists in both languages, and every error code
+// the actions return has a text.
+func TestPageTextsAndErrorCodesAreTranslated(t *testing.T) {
+	js, err := os.ReadFile("plugin/ui/dreame-page.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]bool{}
+	for _, m := range regexp.MustCompile(`tr\('(dreame\.[a-z_.]+)'`).FindAllStringSubmatch(string(js), -1) {
+		keys[m[1]] = true
+	}
+	for _, m := range regexp.MustCompile("tr\\(`(dreame\\.[a-z_.]+)\\$\\{").FindAllStringSubmatch(string(js), -1) {
+		suffixes := []string{"de", "cn", "us", "sg", "ru", "i2"}
+		if strings.HasSuffix(m[1], "source.") {
+			suffixes = []string{"ui", "config"}
+		}
+		for _, suffix := range suffixes {
+			keys[m[1]+suffix] = true
+		}
+	}
+	goSrc := ""
+	for _, f := range []string{"actions.go"} {
+		b, _ := os.ReadFile(f)
+		goSrc += string(b)
+	}
+	for _, m := range regexp.MustCompile(`pluginsdk\.Errorf\("([a-z_]+)"`).FindAllStringSubmatch(goSrc, -1) {
+		if m[1] != "plugin_error" && m[1] != "unknown_action" {
+			keys["dreame.err."+m[1]] = true
+		}
+	}
+	if len(keys) < 40 {
+		t.Fatalf("only %d keys found: the extraction broke", len(keys))
+	}
+	for _, lang := range []string{"de", "en"} {
+		var tr map[string]string
+		readJSON(t, "plugin/i18n/"+lang+".json", &tr)
+		for k := range keys {
+			if tr[k] == "" {
+				t.Errorf("%s: no text for %s", lang, k)
+			}
 		}
 	}
 }

@@ -58,8 +58,15 @@ func TestParseConfigRejects(t *testing.T) {
 	if _, err := parseConfig(json.RawMessage(`[1]`)); err == nil {
 		t.Error("array accepted")
 	}
-	if _, err := parseConfig(nil); err == nil {
-		t.Error("empty config accepted")
+	// Without host and token there is no single device: vacuums are added in the UI.
+	for _, empty := range []json.RawMessage{nil, json.RawMessage(`{}`), cfgJSON(map[string]any{"poll_seconds": 30})} {
+		c, err := parseConfig(empty)
+		if err != nil || c.Host != "" {
+			t.Errorf("%s: %+v %v", empty, c, err)
+		}
+	}
+	if c, _ := parseConfig(cfgJSON(map[string]any{"poll_seconds": 30})); c.PollSeconds != 30 {
+		t.Errorf("poll %d", c.PollSeconds)
 	}
 }
 

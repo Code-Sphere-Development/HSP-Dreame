@@ -11,8 +11,9 @@ import (
 
 // config is the plugin configuration (plugin/schema.json), with defaults
 // applied. The core's schema form supports secret fields only at the top
-// level, not inside arrays of objects, so one plugin instance serves one
-// vacuum (see the README).
+// level, not inside arrays of objects, so the flat fields describe at most
+// one vacuum (the "legacy" device); more are added in the UI and kept in
+// devices.json.
 type config struct {
 	Name        string
 	Host        string
@@ -78,8 +79,19 @@ func parseConfig(raw json.RawMessage) (config, error) {
 	if len(c.Name) > 64 {
 		return config{}, errors.New("configuration: name is longer than 64 characters")
 	}
+	if p := in.PollSeconds; p != nil {
+		if *p < minPollSeconds || *p > maxPollSeconds {
+			return config{}, errors.New("configuration: poll_seconds must be between 5 and 3600")
+		}
+		c.PollSeconds = *p
+	}
+	// Host and token are optional (vacuums are added with "Gerät hinzufügen");
+	// given, they describe one vacuum, and then both are needed.
+	if c.Host == "" && strings.TrimSpace(in.Token) == "" {
+		return config{Name: c.Name, PollSeconds: c.PollSeconds}, nil
+	}
 	if c.Host == "" || strings.TrimSpace(in.Token) == "" {
-		return config{}, errors.New("configuration: host and token are required")
+		return config{}, errors.New("configuration: host and token belong together")
 	}
 	if !validHost(c.Host) {
 		return config{}, errors.New("configuration: host must be an IPv4 address or a hostname (no port, no path)")
@@ -89,12 +101,6 @@ func parseConfig(raw json.RawMessage) (config, error) {
 		return config{}, errors.New("configuration: token must be 32 hexadecimal characters")
 	}
 	c.Token = tok
-	if p := in.PollSeconds; p != nil {
-		if *p < minPollSeconds || *p > maxPollSeconds {
-			return config{}, errors.New("configuration: poll_seconds must be between 5 and 3600")
-		}
-		c.PollSeconds = *p
-	}
 	return c, nil
 }
 
