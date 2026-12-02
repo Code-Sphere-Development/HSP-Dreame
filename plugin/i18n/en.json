@@ -1,0 +1,6 @@
+{
+  "dreame.config.name": "Name of the vacuum (optional, default: Dreame)",
+  "dreame.config.host": "IP address or hostname of the vacuum on the home network (e.g. 192.168.1.50)",
+  "dreame.config.token": "Device token, 32 hex characters (see README: obtaining the token)",
+  "dreame.config.poll_seconds": "Polling interval in seconds (5–3600)"
+}

@@ -1,0 +1,6 @@
+{
+  "dreame.config.name": "Name des Saugroboters (optional, Standard: Dreame)",
+  "dreame.config.host": "IP-Adresse oder Hostname des Saugroboters im Heimnetz (z. B. 192.168.1.50)",
+  "dreame.config.token": "Geräte-Token, 32 Hexzeichen (siehe README: Token beschaffen)",
+  "dreame.config.poll_seconds": "Abfrageintervall in Sekunden (5–3600)"
+}
