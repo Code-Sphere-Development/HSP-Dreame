@@ -107,7 +107,7 @@ func TestManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := string(b)
-	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.2.0\n",
+	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.2.1\n",
 		"protocol: 1\n", "executable: plugin-dreame", "config_schema: schema.json", "translations: i18n"} {
 		if !strings.Contains(m, want) {
 			t.Errorf("plugin.yaml lacks %q", want)
@@ -168,5 +168,29 @@ func TestPageTextsAndErrorCodesAreTranslated(t *testing.T) {
 				t.Errorf("%s: no text for %s", lang, k)
 			}
 		}
+	}
+}
+
+// The page runs in a sandboxed iframe: no form submit, no fetch of its own
+// for actions; texts come from window.smarthome.t first.
+func TestPageWorksInTheSandbox(t *testing.T) {
+	b, err := os.ReadFile("plugin/ui/dreame-page.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(b)
+	for _, bad := range []string{"'submit'", "\"submit\"", "<form", "el('form'", "type: 'submit'"} {
+		if strings.Contains(js, bad) {
+			t.Errorf("the page relies on form submit (%s)", bad)
+		}
+	}
+	if strings.Count(js, "fetch(") != 1 || !strings.Contains(js, "config-schema") {
+		t.Error("the only fetch must be the translation fallback")
+	}
+	if strings.Index(js, "viaCore(key)") > strings.Index(js, "texts[key]") {
+		t.Error("window.smarthome.t must come before the fallback texts")
+	}
+	if !strings.Contains(js, "window.smarthome.pluginAction") || !strings.Contains(js, "'Enter'") {
+		t.Error("actions via pluginAction and Enter handling expected")
 	}
 }

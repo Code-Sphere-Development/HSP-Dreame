@@ -11,7 +11,24 @@ const REGIONS = ['de', 'cn', 'us', 'sg', 'ru', 'i2'];
 
 let texts = {};
 
+// Texts: window.smarthome.t first (in the sandboxed iframe of an installed
+// plugin the core answers with the plugin's own translations); the
+// config-schema fetch is only a fallback outside the sandbox, where the page
+// can reach /api. Inside the sandbox the page has an opaque origin and the
+// fetch simply fails.
+const viaCore = (key) => {
+  const t = window.smarthome && window.smarthome.t;
+  if (typeof t !== 'function') return undefined;
+  try {
+    const v = t(key);
+    return v && v !== key ? v : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 async function loadTexts() {
+  if (viaCore('dreame.ui.refresh') !== undefined) return; // the core translates
   try {
     const res = await fetch(`/api/v1/admin/plugins/${PLUGIN_ID}/config-schema`, { credentials: 'same-origin' });
     if (!res.ok) return;
@@ -24,11 +41,9 @@ async function loadTexts() {
 }
 
 function tr(key, params) {
-  let msg = texts[key];
-  if (msg === undefined) {
-    const t = window.smarthome && window.smarthome.t;
-    msg = (typeof t === 'function' ? t(key) : key) || key;
-  }
+  let msg = viaCore(key);
+  if (msg === undefined) msg = texts[key];
+  if (msg === undefined) msg = key;
   if (params) msg = msg.replace(/\{(\w+)\}/g, (whole, name) => (name in params ? String(params[name]) : whole));
   return msg;
 }
@@ -45,6 +60,16 @@ function errorText(e) {
   const code = errorCode(e);
   if (code && texts[`dreame.err.${code}`] !== undefined) return texts[`dreame.err.${code}`];
   return e && e.message ? e.message : String(e);
+}
+
+/** Enter in a text field of box runs fn (no form submit in the sandbox). */
+function onEnter(box, fn) {
+  box.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && ev.target && ev.target.tagName === 'INPUT') {
+      ev.preventDefault();
+      fn();
+    }
+  });
 }
 
 const validToken = (s) => /^[0-9a-fA-F]{32}$/.test(String(s).trim());
@@ -263,11 +288,13 @@ class DreameAddPage extends HTMLElement {
         el('span', { className: 'meta', textContent: tr('dreame.add.token_hint') })),
     ];
     if (s.error) kids.push(el('p', { className: 'error', role: 'alert', textContent: s.error }));
-    const submit = el('button', { type: 'submit', className: 'primary', textContent: tr('dreame.add.submit'), disabled: this.busy });
+    const submit = button(tr('dreame.add.submit'), () => this.addLocal(), 'primary');
+    submit.disabled = this.busy;
     kids.push(el('div', { className: 'row' }, submit, button(tr('dreame.add.cancel'), () => { this.sel = null; this.render(); })));
-    const form = el('form', { noValidate: true }, ...kids);
-    form.addEventListener('submit', (ev) => { ev.preventDefault(); this.addLocal(); });
-    return form;
+    // No form element: the sandbox forbids submitting; Enter in a field works like the button.
+    const box = el('div', {}, ...kids);
+    onEnter(box, () => this.addLocal());
+    return box;
   }
 
   async addLocal() {
@@ -307,10 +334,11 @@ class DreameAddPage extends HTMLElement {
     const region = el('select', {}, ...REGIONS.map((r) => el('option', { value: r, textContent: tr(`dreame.add.region.${r}`), selected: r === c.region })));
     region.disabled = this.cloudBusy;
     region.addEventListener('change', () => { c.region = region.value; });
-    const submit = el('button', { type: 'submit', className: 'primary', textContent: this.cloudBusy ? tr('dreame.add.logging_in') : tr('dreame.add.login'), disabled: this.cloudBusy });
-    const form = el('form', { noValidate: true }, mk('username', 'text', 'dreame.add.username'), mk('password', 'password', 'dreame.add.password'),
+    const submit = button(this.cloudBusy ? tr('dreame.add.logging_in') : tr('dreame.add.login'), () => this.login(), 'primary');
+    submit.disabled = this.cloudBusy;
+    const form = el('div', {}, mk('username', 'text', 'dreame.add.username'), mk('password', 'password', 'dreame.add.password'),
       el('label', { className: 'field' }, el('span', { className: 'meta', textContent: tr('dreame.add.region') }), region), el('div', { className: 'row' }, submit));
-    form.addEventListener('submit', (ev) => { ev.preventDefault(); this.login(); });
+    onEnter(form, () => this.login());
     const kids = [el('h3', { textContent: tr('dreame.add.cloud_title') }), el('p', { className: 'meta', textContent: tr('dreame.add.cloud_hint') }), form];
     const r = this.cloudResult;
     if (r && r.verification !== undefined) {
