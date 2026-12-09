@@ -297,7 +297,7 @@ func cloudError(err error) error {
 	case errors.As(err, &ue):
 		return pluginsdk.Errorf("cloud_unexpected", "%s", ue.Error())
 	}
-	return pluginsdk.Errorf("cloud_unexpected", "unexpected error")
+	return pluginsdk.Errorf("cloud_unexpected", "step ?")
 }
 
 func (h *handler) xm() *xiaomiClient {

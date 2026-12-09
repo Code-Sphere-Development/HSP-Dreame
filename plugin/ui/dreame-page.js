@@ -60,8 +60,10 @@ function errorText(e) {
   const code = errorCode(e);
   if (code === 'cloud_unexpected') {
     // the server's message is a fixed, safe text ("unexpected answer in step 2 (...)"); shown as plain text
-    const msg = tr('dreame.err.cloud_unexpected', { detail: e && e.message ? e.message : '' });
-    if (msg !== 'dreame.err.cloud_unexpected') return msg;
+    const detail = e && e.message ? String(e.message) : '';
+    const key = detail ? 'dreame.err.cloud_unexpected' : 'dreame.err.cloud_error';
+    const msg = tr(key, { detail });
+    if (msg !== key) return msg;
   }
   if (code && texts[`dreame.err.${code}`] !== undefined) return texts[`dreame.err.${code}`];
   return e && e.message ? e.message : String(e);

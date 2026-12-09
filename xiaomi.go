@@ -55,10 +55,8 @@ func xiaomiCode(body []byte) int {
 	return c.Code
 }
 
-const (
-	retryMinLeft = 15 * time.Second // a retry needs at least this much of the deadline left
-	retryPause   = time.Second
-)
+// retryMinLeft: a retry needs at least this much of the deadline left.
+const retryMinLeft = 15 * time.Second
 
 // canRetry says whether a retry still fits into the deadline of ctx.
 func canRetry(ctx context.Context) bool {
@@ -71,9 +69,9 @@ func canRetry(ctx context.Context) bool {
 	return true
 }
 
-// pause waits retryPause; false if ctx ended meanwhile.
-func pause(ctx context.Context) bool {
-	t := time.NewTimer(retryPause)
+// pause waits x.retryPause; false if ctx ended meanwhile.
+func (x *xiaomiClient) pause(ctx context.Context) bool {
+	t := time.NewTimer(x.retryPause)
 	defer t.Stop()
 	select {
 	case <-t.C:
@@ -105,6 +103,7 @@ type xiaomiClient struct {
 	okURL       func(*url.URL) bool // which URLs the login may be sent on to (verification links, sts location)
 	now         func() time.Time
 	rnd         io.Reader
+	retryPause  time.Duration // wait before the one retry
 }
 
 func newXiaomiClient() *xiaomiClient {
@@ -116,6 +115,8 @@ func newXiaomiClient() *xiaomiClient {
 		okURL: xiaomiHost,
 		now:   time.Now,
 		rnd:   rand.Reader,
+
+		retryPause: time.Second,
 	}
 }
 
@@ -241,7 +242,7 @@ func (x *xiaomiClient) do(req *http.Request) (*http.Response, []byte, error) {
 // the cloud could not be reached and the deadline allows it.
 func (x *xiaomiClient) doGet(ctx context.Context, newReq func() *http.Request) (*http.Response, []byte, error) {
 	resp, body, err := x.do(newReq())
-	if errors.Is(err, errUnreachable) && canRetry(ctx) && pause(ctx) {
+	if errors.Is(err, errUnreachable) && canRetry(ctx) && x.pause(ctx) {
 		resp, body, err = x.do(newReq())
 	}
 	return resp, body, err
@@ -256,7 +257,7 @@ type session struct{ ssecurity, userID, serviceToken, agent string }
 // their GET themselves.
 func (x *xiaomiClient) login(ctx context.Context, user, password string) (session, error) {
 	s, step, err := x.loginOnce(ctx, user, password)
-	if errors.Is(err, errUnreachable) && step == 2 && canRetry(ctx) && pause(ctx) {
+	if errors.Is(err, errUnreachable) && step == 2 && canRetry(ctx) && x.pause(ctx) {
 		s, _, err = x.loginOnce(ctx, user, password)
 	}
 	return s, err

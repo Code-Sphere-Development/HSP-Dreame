@@ -127,6 +127,7 @@ func (f *fakeXiaomi) client() *xiaomiClient {
 	x.apiBase = func(region string) string { f.mu.Lock(); f.region = region; f.mu.Unlock(); return f.srv.URL }
 	x.okURL = func(u *url.URL) bool { return strings.HasPrefix(u.String(), f.srv.URL) || xiaomiHost(u) }
 	x.rnd = repeatReader(7)
+	x.retryPause = time.Millisecond
 	return x
 }
 
@@ -299,6 +300,7 @@ func TestXiaomiVerificationRequired(t *testing.T) {
 
 func TestXiaomiUnreachableAndGarbage(t *testing.T) {
 	x := newXiaomiClient()
+	x.retryPause = time.Millisecond
 	x.accountBase = "http://127.0.0.1:1"
 	x.http.Timeout = time.Second
 	_, err := x.login(context.Background(), fxUser, fxPassword)
@@ -337,8 +339,19 @@ func TestXiaomiNetworkErrorIsUnreachable(t *testing.T) {
 	// a deadline that has passed is unreachable as well
 	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
 	defer cancel()
-	if _, err := newXiaomiClient().login(ctx, fxUser, fxPassword); !errors.Is(err, errUnreachable) {
+	if _, err := x.login(ctx, fxUser, fxPassword); !errors.Is(err, errUnreachable) {
 		t.Errorf("deadline: %v", err)
+	}
+}
+
+func TestXiaomiPauseStopsOnCancel(t *testing.T) {
+	x := newXiaomiClient()
+	x.retryPause = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if x.pause(ctx) || time.Since(start) > time.Second {
+		t.Error("pause did not stop on cancel")
 	}
 }
 
