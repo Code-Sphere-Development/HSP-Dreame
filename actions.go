@@ -287,6 +287,19 @@ func (h *handler) actionDiscover(ctx context.Context) (json.RawMessage, error) {
 	return json.Marshal(out)
 }
 
+// cloudError maps a failure of the Xiaomi cloud calls to a plugin error whose
+// text is safe to show (no URL, answer content, token or account name).
+func cloudError(err error) error {
+	var ue *unexpectedError
+	switch {
+	case errors.Is(err, errUnreachable):
+		return pluginsdk.Errorf("cloud_unreachable", "the Xiaomi cloud could not be reached (network or timeout)")
+	case errors.As(err, &ue):
+		return pluginsdk.Errorf("cloud_unexpected", "%s", ue.Error())
+	}
+	return pluginsdk.Errorf("cloud_unexpected", "unexpected error")
+}
+
 func (h *handler) xm() *xiaomiClient {
 	if h.xiaomi != nil {
 		return h.xiaomi
@@ -322,11 +335,11 @@ func (h *handler) actionCloudLogin(ctx context.Context, payload json.RawMessage)
 	case errors.Is(err, errLoginFailed):
 		return nil, pluginsdk.Errorf("login_failed", "the account name or password was not accepted")
 	case err != nil:
-		return nil, pluginsdk.Errorf("cloud_error", "the Xiaomi cloud could not be reached or answered unexpectedly")
+		return nil, cloudError(err)
 	}
 	devs, err := x.devices(ctx, region, sess)
 	if err != nil {
-		return nil, pluginsdk.Errorf("cloud_error", "the device list could not be read")
+		return nil, cloudError(err)
 	}
 	byDID := map[string]cloudDevice{}
 	var vacs []cloudDevice

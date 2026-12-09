@@ -73,6 +73,8 @@
   "dreame.err.in_config": "Dieser Saugroboter steht in der Plugin-Konfiguration und wird dort geändert.",
   "dreame.err.login_failed": "Konto oder Passwort wurden nicht akzeptiert.",
   "dreame.err.cloud_error": "Die Xiaomi-Cloud ist nicht erreichbar oder antwortet unerwartet.",
+  "dreame.err.cloud_unreachable": "Die Xiaomi-Cloud ist gerade nicht erreichbar (Netzwerk oder Zeitüberschreitung). Bitte später erneut versuchen.",
+  "dreame.err.cloud_unexpected": "Die Xiaomi-Cloud hat unerwartet geantwortet ({detail}).",
   "dreame.err.session_expired": "Die Anmeldung ist abgelaufen. Bitte erneut anmelden.",
   "dreame.err.no_token": "Die Cloud liefert für diesen Saugroboter keinen Token.",
   "dreame.err.no_address": "Die lokale Adresse ist unbekannt und der Saugroboter hat auf die Suche nicht geantwortet.",

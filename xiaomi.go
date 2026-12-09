@@ -31,8 +31,57 @@ var xiaomiRegions = map[string]string{"cn": "", "de": "de.", "us": "us.", "sg": 
 
 var (
 	errLoginFailed = errors.New("login failed")
-	errCloud       = errors.New("the Xiaomi cloud answered with an error")
+	// errUnreachable: network error, read error, timeout or HTTP 5xx. It
+	// never carries the URL, query or body (they could contain tokens).
+	errUnreachable = errors.New("the Xiaomi cloud cannot be reached")
 )
+
+// unexpectedError: the cloud answered, but not as the protocol says. Step 1 =
+// serviceLogin (_sign), 2 = serviceLoginAuth2, 3 = location (serviceToken
+// cookie), 4 = device_list. Code is Xiaomi's "code" if readable, else 0;
+// Status the HTTP status. Nothing of the answer itself is kept.
+type unexpectedError struct{ Step, Code, Status int }
+
+func (e *unexpectedError) Error() string {
+	return fmt.Sprintf("unexpected answer in step %d (code %d, HTTP %d)", e.Step, e.Code, e.Status)
+}
+
+// xiaomiCode reads the "code" of an answer, 0 if it is not readable.
+func xiaomiCode(body []byte) int {
+	var c struct {
+		Code int `json:"code"`
+	}
+	_ = json.Unmarshal(stripStart(body), &c)
+	return c.Code
+}
+
+const (
+	retryMinLeft = 15 * time.Second // a retry needs at least this much of the deadline left
+	retryPause   = time.Second
+)
+
+// canRetry says whether a retry still fits into the deadline of ctx.
+func canRetry(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < retryMinLeft {
+		return false
+	}
+	return true
+}
+
+// pause waits retryPause; false if ctx ended meanwhile.
+func pause(ctx context.Context) bool {
+	t := time.NewTimer(retryPause)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
 // verificationRequired: Xiaomi wants a confirmation (two-step verification
 // or a captcha) before it logs in; URL is where the user does that.
@@ -174,21 +223,47 @@ func stripStart(b []byte) []byte {
 func (x *xiaomiClient) do(req *http.Request) (*http.Response, []byte, error) {
 	resp, err := x.http.Do(req)
 	if err != nil {
-		// net/http errors carry the URL (no credentials: they travel in the body).
-		return nil, nil, errors.New("the Xiaomi cloud cannot be reached")
+		// net/http errors carry the URL (and with it possibly tokens): drop them.
+		return nil, nil, errUnreachable
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, nil, errors.New("the Xiaomi cloud cannot be reached")
+		return nil, nil, errUnreachable
+	}
+	if resp.StatusCode >= 500 {
+		return nil, nil, errUnreachable
 	}
 	return resp, body, nil
+}
+
+// doGet is do for the idempotent GET steps: one retry after a short pause if
+// the cloud could not be reached and the deadline allows it.
+func (x *xiaomiClient) doGet(ctx context.Context, newReq func() *http.Request) (*http.Response, []byte, error) {
+	resp, body, err := x.do(newReq())
+	if errors.Is(err, errUnreachable) && canRetry(ctx) && pause(ctx) {
+		resp, body, err = x.do(newReq())
+	}
+	return resp, body, err
 }
 
 // session is what a login yields; it lives only for the device list call.
 type session struct{ ssecurity, userID, serviceToken, agent string }
 
+// login runs the login; if the cloud cannot be reached in step 2 (the POST
+// with the password hash, never repeated on its own) the whole login is tried
+// once more, as long as enough of the deadline is left. Steps 1 and 3 retry
+// their GET themselves.
 func (x *xiaomiClient) login(ctx context.Context, user, password string) (session, error) {
+	s, step, err := x.loginOnce(ctx, user, password)
+	if errors.Is(err, errUnreachable) && step == 2 && canRetry(ctx) && pause(ctx) {
+		s, _, err = x.loginOnce(ctx, user, password)
+	}
+	return s, err
+}
+
+// loginOnce also returns the step the error happened in.
+func (x *xiaomiClient) loginOnce(ctx context.Context, user, password string) (session, int, error) {
 	var s session
 	rb := make([]byte, 3)
 	_, _ = io.ReadFull(x.rnd, rb)
@@ -197,18 +272,20 @@ func (x *xiaomiClient) login(ctx context.Context, user, password string) (sessio
 	cookie := "sdkVersion=accountsdk-18.8.15; deviceId=" + deviceID
 
 	// 1: the sign of the login page
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, x.accountBase+"/pass/serviceLogin?sid=xiaomiio&_json=true", nil)
-	req.Header.Set("Cookie", cookie)
-	req.Header.Set("User-Agent", fmt.Sprintf(userAgent, deviceID))
-	_, body, err := x.do(req)
+	resp, body, err := x.doGet(ctx, func() *http.Request {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, x.accountBase+"/pass/serviceLogin?sid=xiaomiio&_json=true", nil)
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("User-Agent", fmt.Sprintf(userAgent, deviceID))
+		return req
+	})
 	if err != nil {
-		return s, err
+		return s, 1, err
 	}
 	var step1 struct {
 		Sign string `json:"_sign"`
 	}
 	if json.Unmarshal(stripStart(body), &step1) != nil || step1.Sign == "" {
-		return s, errCloud
+		return s, 1, &unexpectedError{Step: 1, Code: xiaomiCode(body), Status: resp.StatusCode}
 	}
 
 	// 2: the credentials (the password only as its MD5, upper case)
@@ -217,13 +294,13 @@ func (x *xiaomiClient) login(ctx context.Context, user, password string) (sessio
 		"sid": {"xiaomiio"}, "hash": {strings.ToUpper(hex.EncodeToString(sum[:]))}, "callback": {"https://sts.api.io.mi.com/sts"},
 		"qs": {"%3Fsid%3Dxiaomiio%26_json%3Dtrue"}, "user": {user}, "_sign": {step1.Sign}, "_json": {"true"},
 	}
-	req, _ = http.NewRequestWithContext(ctx, http.MethodPost, x.accountBase+"/pass/serviceLoginAuth2", strings.NewReader(form.Encode()))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, x.accountBase+"/pass/serviceLoginAuth2", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Cookie", cookie+"; userId="+url.QueryEscape(user))
 	req.Header.Set("User-Agent", fmt.Sprintf(userAgent, deviceID))
-	_, body, err = x.do(req)
+	resp, body, err = x.do(req)
 	if err != nil {
-		return s, err
+		return s, 2, err
 	}
 	var step2 struct {
 		Code            int         `json:"code"`
@@ -234,7 +311,7 @@ func (x *xiaomiClient) login(ctx context.Context, user, password string) (sessio
 		CaptchaURL      string      `json:"captchaUrl"`
 	}
 	if json.Unmarshal(stripStart(body), &step2) != nil {
-		return s, errCloud
+		return s, 2, &unexpectedError{Step: 2, Status: resp.StatusCode}
 	}
 	if step2.NotificationURL != "" || step2.CaptchaURL != "" {
 		raw := step2.NotificationURL
@@ -245,26 +322,28 @@ func (x *xiaomiClient) login(ctx context.Context, user, password string) (sessio
 			}
 		}
 		if u, err := url.Parse(raw); err == nil && x.okURL(u) {
-			return s, &verificationRequired{URL: u.String()}
+			return s, 2, &verificationRequired{URL: u.String()}
 		}
-		return s, &verificationRequired{}
+		return s, 2, &verificationRequired{}
 	}
 	if len(step2.SSecurity) < 4 || step2.Location == "" {
-		return s, errLoginFailed
+		return s, 2, errLoginFailed
 	}
 	s.ssecurity, s.userID = step2.SSecurity, step2.UserID.String()
 	loc, err := url.Parse(step2.Location)
 	if err != nil || !x.okURL(loc) {
-		return s, errCloud
+		return s, 3, &unexpectedError{Step: 3, Code: step2.Code, Status: resp.StatusCode}
 	}
 
 	// 3: the location sets the serviceToken cookie
-	req, _ = http.NewRequestWithContext(ctx, http.MethodGet, loc.String(), nil)
-	req.Header.Set("User-Agent", fmt.Sprintf(userAgent, deviceID))
-	req.Header.Set("Cookie", cookie)
-	resp, _, err := x.do(req)
+	resp, _, err = x.doGet(ctx, func() *http.Request {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, loc.String(), nil)
+		req.Header.Set("User-Agent", fmt.Sprintf(userAgent, deviceID))
+		req.Header.Set("Cookie", cookie)
+		return req
+	})
 	if err != nil {
-		return s, err
+		return s, 3, err
 	}
 	for _, c := range resp.Cookies() {
 		if c.Name == "serviceToken" {
@@ -272,9 +351,11 @@ func (x *xiaomiClient) login(ctx context.Context, user, password string) (sessio
 		}
 	}
 	if s.serviceToken == "" {
-		return s, errLoginFailed
+		// Step 2 already accepted the credentials (ssecurity and location),
+		// so a missing cookie is not a wrong password.
+		return s, 3, &unexpectedError{Step: 3, Status: resp.StatusCode}
 	}
-	return s, nil
+	return s, 0, nil
 }
 
 // devices lists the account's devices of a region.
@@ -289,7 +370,7 @@ func (x *xiaomiClient) devices(ctx context.Context, region string, s session) ([
 	const data = `{"getVirtualModel":false,"getHuamiDevices":0,"get_split_device":false,"support_smart_home":true}`
 	form, sn, err := encryptParams("POST", "/home/device_list", data, s.ssecurity, nonce)
 	if err != nil {
-		return nil, errCloud
+		return nil, &unexpectedError{Step: 4}
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, x.apiBase(region)+"/app/home/device_list", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -302,11 +383,11 @@ func (x *xiaomiClient) devices(ctx context.Context, region string, s session) ([
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, errCloud
+		return nil, &unexpectedError{Step: 4, Status: resp.StatusCode}
 	}
 	plain, err := decryptResponse(sn, string(body))
 	if err != nil {
-		return nil, errCloud
+		return nil, &unexpectedError{Step: 4, Status: resp.StatusCode}
 	}
 	var out struct {
 		Code   int `json:"code"`
@@ -315,7 +396,7 @@ func (x *xiaomiClient) devices(ctx context.Context, region string, s session) ([
 		} `json:"result"`
 	}
 	if json.Unmarshal(plain, &out) != nil || out.Code != 0 {
-		return nil, errCloud
+		return nil, &unexpectedError{Step: 4, Code: out.Code, Status: resp.StatusCode}
 	}
 	return out.Result.List, nil
 }

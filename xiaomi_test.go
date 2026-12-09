@@ -106,7 +106,8 @@ type fakeXiaomi struct {
 	t         *testing.T
 	srv       *httptest.Server
 	mu        sync.Mutex
-	mode      string // "ok", "verify", "captcha"
+	mode      string // "ok", "verify", "captcha", "no_sign", "bad_step2", "bad_location", "list500", "list403", "flaky1"
+	flaky     int    // mode "flaky1": GETs of step 1 that are dropped before one succeeds
 	list      []map[string]any
 	region    string
 	hits      []string
@@ -136,6 +137,22 @@ func (f *fakeXiaomi) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 	switch r.URL.Path {
 	case "/pass/serviceLogin":
+		if mode == "no_sign" {
+			_, _ = w.Write([]byte(`&&&START&&&{"code":70016}`))
+			return
+		}
+		if mode == "flaky1" {
+			f.mu.Lock()
+			drop := f.flaky > 0
+			f.flaky--
+			f.mu.Unlock()
+			if drop {
+				hj, _ := w.(http.Hijacker)
+				c, _, _ := hj.Hijack()
+				_ = c.Close()
+				return
+			}
+		}
 		if !strings.Contains(r.Header.Get("Cookie"), "sdkVersion=accountsdk") || r.URL.Query().Get("sid") != "xiaomiio" {
 			http.Error(w, "bad", 400)
 			return
@@ -155,6 +172,10 @@ func (f *fakeXiaomi) serve(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`&&&START&&&{"code":0,"notificationUrl":"https://account.xiaomi.com/identity/authStart?sid=xiaomiio&context=abc"}`))
 		case mode == "captcha":
 			_, _ = w.Write([]byte(`&&&START&&&{"code":87001,"captchaUrl":"/pass/getCode?icodeType=login"}`))
+		case mode == "bad_step2":
+			_, _ = w.Write([]byte(`<html>nope`))
+		case mode == "bad_location":
+			_, _ = w.Write([]byte(`&&&START&&&{"code":0,"ssecurity":"` + fxSSec + `","userId":424242,"location":"http://evil.invalid/sts"}`))
 		case !okHash:
 			_, _ = w.Write([]byte(`&&&START&&&{"code":70016,"desc":"login failed"}`))
 		default:
@@ -172,6 +193,17 @@ func (f *fakeXiaomi) serve(w http.ResponseWriter, r *http.Request) {
 
 func (f *fakeXiaomi) deviceList(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
+	f.mu.Lock()
+	mode := f.mode
+	f.mu.Unlock()
+	if mode == "list500" {
+		http.Error(w, "boom", 500)
+		return
+	}
+	if mode == "list403" {
+		http.Error(w, "forbidden", 403)
+		return
+	}
 	cookie := r.Header.Get("Cookie")
 	if !strings.Contains(cookie, "serviceToken="+fxService) || !strings.Contains(cookie, "userId=424242") {
 		http.Error(w, "unauthorized", 401)
@@ -276,8 +308,125 @@ func TestXiaomiUnreachableAndGarbage(t *testing.T) {
 	garbage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("<html>")) }))
 	defer garbage.Close()
 	x.accountBase = garbage.URL
-	if _, err := x.login(context.Background(), fxUser, fxPassword); !errors.Is(err, errCloud) {
+	var ue *unexpectedError
+	if _, err := x.login(context.Background(), fxUser, fxPassword); !errors.As(err, &ue) || ue.Step != 1 {
 		t.Errorf("garbage: %v", err)
+	}
+}
+
+// secretsAbsent fails if a message contains a secret of the fake account.
+func secretsAbsent(t *testing.T, msg string) {
+	t.Helper()
+	md5sum := md5.Sum([]byte(fxPassword))
+	for _, sec := range []string{fxPassword, strings.ToUpper(hex.EncodeToString(md5sum[:])), fxUser, fxService, fxSSec, "SIGN-1", "127.0.0.1", "http"} {
+		if strings.Contains(msg, sec) {
+			t.Errorf("message %q contains %q", msg, sec)
+		}
+	}
+}
+
+func TestXiaomiNetworkErrorIsUnreachable(t *testing.T) {
+	f := newFakeXiaomi(t)
+	x := f.client()
+	f.srv.Close()
+	_, err := x.login(context.Background(), fxUser, fxPassword)
+	if !errors.Is(err, errUnreachable) {
+		t.Fatalf("err %v", err)
+	}
+	secretsAbsent(t, err.Error())
+	// a deadline that has passed is unreachable as well
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	if _, err := newXiaomiClient().login(ctx, fxUser, fxPassword); !errors.Is(err, errUnreachable) {
+		t.Errorf("deadline: %v", err)
+	}
+}
+
+func TestXiaomiUnexpectedAnswersNameTheStep(t *testing.T) {
+	cases := []struct {
+		mode         string
+		step, code   int
+		wantErrorMsg string
+	}{
+		{"no_sign", 1, 70016, "unexpected answer in step 1 (code 70016, HTTP 200)"},
+		{"bad_step2", 2, 0, "unexpected answer in step 2 (code 0, HTTP 200)"},
+		{"bad_location", 3, 0, "unexpected answer in step 3 (code 0, HTTP 200)"},
+	}
+	for _, c := range cases {
+		f := newFakeXiaomi(t)
+		f.mode = c.mode
+		_, err := f.client().login(context.Background(), fxUser, fxPassword)
+		var ue *unexpectedError
+		if !errors.As(err, &ue) || ue.Step != c.step || ue.Code != c.code || ue.Status != 200 || err.Error() != c.wantErrorMsg {
+			t.Errorf("%s: %v", c.mode, err)
+			continue
+		}
+		secretsAbsent(t, err.Error())
+	}
+}
+
+func TestXiaomiMissingServiceTokenIsNotAWrongPassword(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/pass/serviceLogin":
+			_, _ = w.Write([]byte(`&&&START&&&{"_sign":"S"}`))
+		case "/pass/serviceLoginAuth2":
+			_, _ = w.Write([]byte(`&&&START&&&{"code":0,"ssecurity":"` + fxSSec + `","userId":1,"location":"http://` + r.Host + `/sts"}`))
+		default: // /sts without a cookie
+		}
+	}))
+	defer srv.Close()
+	x := newXiaomiClient()
+	x.accountBase = srv.URL
+	x.okURL = func(*url.URL) bool { return true }
+	_, err := x.login(context.Background(), fxUser, fxPassword)
+	var ue *unexpectedError
+	if !errors.As(err, &ue) || ue.Step != 3 || errors.Is(err, errLoginFailed) {
+		t.Errorf("err %v", err)
+	}
+}
+
+func TestXiaomiDeviceListErrors(t *testing.T) {
+	f := newFakeXiaomi(t)
+	x := f.client()
+	sess, err := x.login(context.Background(), fxUser, fxPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mode = "list500"
+	if _, err := x.devices(context.Background(), "de", sess); !errors.Is(err, errUnreachable) {
+		t.Errorf("500: %v", err)
+	}
+	f.mode = "list403"
+	_, err = x.devices(context.Background(), "de", sess)
+	var ue *unexpectedError
+	if !errors.As(err, &ue) || ue.Step != 4 || ue.Status != 403 {
+		t.Errorf("403: %v", err)
+	} else {
+		secretsAbsent(t, err.Error())
+	}
+}
+
+func TestXiaomiRetriesOnceOnNetworkError(t *testing.T) {
+	f := newFakeXiaomi(t)
+	f.mode, f.flaky = "flaky1", 1
+	sess, err := f.client().login(context.Background(), fxUser, fxPassword)
+	if err != nil || sess.serviceToken != fxService {
+		t.Fatalf("second attempt should succeed: %v", err)
+	}
+	// two drops in a row: given up after the one retry
+	f2 := newFakeXiaomi(t)
+	f2.mode, f2.flaky = "flaky1", 2
+	if _, err := f2.client().login(context.Background(), fxUser, fxPassword); !errors.Is(err, errUnreachable) {
+		t.Errorf("err %v", err)
+	}
+	// no retry if too little of the deadline is left
+	f3 := newFakeXiaomi(t)
+	f3.mode, f3.flaky = "flaky1", 1
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := f3.client().login(ctx, fxUser, fxPassword); !errors.Is(err, errUnreachable) {
+		t.Errorf("short deadline: %v", err)
 	}
 }
 

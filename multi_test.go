@@ -729,8 +729,31 @@ func TestCloudWrongPasswordAndBadInput(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 	fx.srv.Close()
-	if _, err := m.act("cloud_login", map[string]any{"username": fxUser, "password": fxPassword}); errCode(err) != "cloud_error" {
+	if _, err := m.act("cloud_login", map[string]any{"username": fxUser, "password": fxPassword}); errCode(err) != "cloud_unreachable" {
 		t.Errorf("unreachable: %v", err)
+	}
+}
+
+func TestCloudLoginErrorCodes(t *testing.T) {
+	a := newFakeDeviceID(t, didA, "dreame.vacuum.p2029")
+	fx := newFakeXiaomi(t)
+	m := cloudRig(t, fx, a)
+	for mode, want := range map[string]string{"no_sign": "unexpected answer in step 1 (code 70016, HTTP 200)", "bad_step2": "unexpected answer in step 2 (code 0, HTTP 200)"} {
+		fx.mode = mode
+		_, err := m.act("cloud_login", map[string]any{"username": fxUser, "password": fxPassword})
+		var e *pluginsdk.Error
+		if errCode(err) != "cloud_unexpected" || !asSDK(err, &e) || !strings.Contains(e.Message, want) {
+			t.Errorf("%s: %v", mode, err)
+		}
+		secretsAbsent(t, err.Error())
+	}
+	fx.mode = "list500"
+	if _, err := m.act("cloud_login", map[string]any{"username": fxUser, "password": fxPassword}); errCode(err) != "cloud_unreachable" {
+		t.Errorf("list500: %v", err)
+	}
+	fx.mode = "list403"
+	if _, err := m.act("cloud_login", map[string]any{"username": fxUser, "password": fxPassword}); errCode(err) != "cloud_unexpected" {
+		t.Errorf("list403: %v", err)
 	}
 }
 

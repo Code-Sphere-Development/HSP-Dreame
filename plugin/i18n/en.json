@@ -73,6 +73,8 @@
   "dreame.err.in_config": "This vacuum is in the plugin configuration; change it there.",
   "dreame.err.login_failed": "The account or password was not accepted.",
   "dreame.err.cloud_error": "The Xiaomi cloud is unreachable or answered unexpectedly.",
+  "dreame.err.cloud_unreachable": "The Xiaomi cloud cannot be reached right now (network or timeout). Please try again later.",
+  "dreame.err.cloud_unexpected": "The Xiaomi cloud answered unexpectedly ({detail}).",
   "dreame.err.session_expired": "The sign-in has expired. Please sign in again.",
   "dreame.err.no_token": "The cloud gives no token for this vacuum.",
   "dreame.err.no_address": "The local address is unknown and the vacuum did not answer the search.",
