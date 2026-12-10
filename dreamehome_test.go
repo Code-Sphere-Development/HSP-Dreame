@@ -1235,3 +1235,22 @@ func TestDreameVacuumOfAnotherAccountReportsAndThrottles(t *testing.T) {
 		t.Error("the list does not say the vacuum is not in the account")
 	}
 }
+
+// A sign-in that arrives while a round is running ends the quiet period at once.
+func TestDreameLoginDuringRoundEndsDeviceGoneQuiet(t *testing.T) {
+	fd := newFakeDreame(t)
+	m := dreameRig(t, fd)
+	m.addDreame(fdCloudDID)
+	r := m.h.runnerFor(fdExt)
+	old := m.h.account()
+	r.goQuiet(deviceGoneRecheck, old) // the round started with the old account ...
+	if !r.quietNow() {
+		t.Fatal("not quiet")
+	}
+	if _, err := m.dreameLogin(nil); err != nil { // ... and a login replaced it meanwhile
+		t.Fatal(err)
+	}
+	if r.quietNow() {
+		t.Error("still quiet after a new account")
+	}
+}

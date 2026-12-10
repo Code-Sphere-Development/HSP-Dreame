@@ -21,7 +21,8 @@ func (h *handler) dc() *dreameCloud {
 // dreameLogin signs in to the Dreamehome cloud, reads the account's
 // vacuums and keeps the signed-in account in memory under a session ID. The
 // password is used for the login and dropped: not stored, not logged, not
-// returned. Only when a vacuum is added is the refresh token stored.
+// returned. The refresh token is stored when a vacuum is added, or at once
+// if the account already has stored vacuums (a new sign-in for them).
 func (h *handler) dreameLogin(ctx context.Context, user, password, region string) (json.RawMessage, error) {
 	if region == "" {
 		region = "eu"
@@ -119,7 +120,7 @@ func (h *handler) adoptLocked(a *dreameAccount) (*dreameAccount, error) {
 func (h *handler) finishAdoptLocked(a, prev *dreameAccount) {
 	if prev != nil && prev != a {
 		prev.disarm() // after this the old account never writes dreamehome.json
-		_ = (accountStore{h.dataDir}).save(a.state())
+		a.persist() // through the account, so a failure shows (saveErr) and saves are ordered by saveMu
 	}
 	for _, s := range h.slots { // runners that waited for a sign-in connect now
 		s.r.poke()
@@ -135,7 +136,7 @@ func (h *handler) abortAdoptLocked(a, prev *dreameAccount) {
 	if prev == nil {
 		_ = (accountStore{h.dataDir}).remove()
 	} else {
-		_ = (accountStore{h.dataDir}).save(prev.state())
+		prev.persist()
 	}
 }
 

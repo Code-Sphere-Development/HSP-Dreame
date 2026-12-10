@@ -245,6 +245,10 @@ func (r *runner) round(ctx context.Context) {
 	if r.quietNow() {
 		return
 	}
+	var acct *dreameAccount // the account this round works with: a login during the round must end the quiet period
+	if r.account != nil {
+		acct = r.account()
+	}
 	ctx, cancel := context.WithTimeout(ctx, roundTimeout)
 	defer cancel()
 	err := r.poll(ctx)
@@ -264,12 +268,12 @@ func (r *runner) round(ctx context.Context) {
 			// wait for a second failure; report once and stay quiet until the
 			// account changes.
 			r.markUnavailable(reason)
-			r.goQuiet(0)
+			r.goQuiet(0, acct)
 		case errors.Is(err, errDeviceGone):
 			// The account does not have this vacuum (another account was signed in):
 			// say so and look again only rarely (or at once after a new login).
 			r.markUnavailable(reason)
-			r.goQuiet(deviceGoneRecheck)
+			r.goQuiet(deviceGoneRecheck, acct)
 		case r.wantID != 0 && (errors.Is(err, errDeviceChanged) || (fails >= failuresBeforeUnavailable && unreachableKind(err))):
 			// A vacuum added by ID: its address may have changed (DHCP), or
 			// another device has it now. Look it up by ID.
@@ -298,7 +302,7 @@ func (r *runner) round(ctx context.Context) {
 // deviceGoneRecheck: how often a vacuum that the account does not list is looked for again.
 const deviceGoneRecheck = 10 * time.Minute
 
-func (r *runner) goQuiet(d time.Duration) {
+func (r *runner) goQuiet(d time.Duration, acct *dreameAccount) {
 	if r.account == nil {
 		return
 	}
@@ -306,7 +310,6 @@ func (r *runner) goQuiet(d time.Duration) {
 	if d > 0 {
 		until = time.Now().Add(d)
 	}
-	acct := r.account()
 	r.mu.Lock()
 	r.quiet = quietState{on: true, acct: acct, until: until}
 	r.mu.Unlock()
