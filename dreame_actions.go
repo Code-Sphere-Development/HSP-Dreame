@@ -120,7 +120,7 @@ func (h *handler) adoptLocked(a *dreameAccount) (*dreameAccount, error) {
 func (h *handler) finishAdoptLocked(a, prev *dreameAccount) {
 	if prev != nil && prev != a {
 		prev.disarm() // after this the old account never writes dreamehome.json
-		a.persist() // through the account, so a failure shows (saveErr) and saves are ordered by saveMu
+		a.persist()   // through the account, so a failure shows (saveErr) and saves are ordered by saveMu
 	}
 	for _, s := range h.slots { // runners that waited for a sign-in connect now
 		s.r.poke()
