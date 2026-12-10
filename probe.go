@@ -1,0 +1,271 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Detection of what a vacuum has. Instead of trusting a model table alone
+// the plugin asks the device for every property Tasshack/dreame-vacuum knows
+// (types.py: DreameVacuumPropertyMapping) that this plugin makes use of, once
+// per connection (and per model/firmware), and creates only what the device
+// answers with code 0 and a value. Tasshack does the same in
+// DreameVacuumDevice._request_properties/_handle_properties: a property
+// without a value is dropped from later requests and its entities are not
+// created.
+
+// probeCandidates is every property the detection asks for (the real ones the
+// catalog and the base profile use). Not asked: maps, voice, schedule, camera
+// and the factory/debug range (siid 99) of Tasshack's table.
+var probeCandidates = func() []propRef {
+	set := map[propRef]bool{}
+	var out []propRef
+	add := func(refs ...propRef) {
+		for _, r := range refs {
+			if !set[r] {
+				set[r] = true
+				out = append(out, r)
+			}
+		}
+	}
+	add(propRef{2, 1}, propRef{2, 2}, propRef{2, 3}, propRef{3, 1}, propRef{3, 2}, propRef{3, 3})
+	for p := 1; p <= 7; p++ { // 4/1 status .. 4/7 task status
+		add(propRef{4, p})
+	}
+	add(propRef{4, 11}, propRef{4, 12}, propRef{4, 20}, propRef{4, 21}, propRef{4, 23}, propRef{4, 25}, propRef{4, 26},
+		propRef{4, 27}, propRef{4, 34}, propRef{4, 36}, propRef{4, 40}, propRef{4, 41}, propRef{4, 46}, propRef{4, 50},
+		propRef{4, 51}, propRef{4, 58}, propRef{4, 60}, propRef{4, 64})
+	add(propRef{5, 1}, propRef{5, 2}, propRef{5, 3}, propRef{5, 4}, propRef{7, 1})
+	add(propRef{9, 1}, propRef{9, 2}, propRef{10, 1}, propRef{10, 2}, propRef{11, 1}, propRef{11, 2})
+	add(propRef{12, 2}, propRef{12, 3}, propRef{12, 4}, propRef{13, 1})
+	add(propRef{15, 1}, propRef{15, 3}, propRef{15, 5})
+	add(propRef{16, 1}, propRef{16, 2}, propRef{18, 1}, propRef{18, 2})
+	add(propRef{27, 1}, propRef{27, 2}, propRef{27, 3}, propRef{27, 4}, propRef{27, 5})
+	add(propRef{28, 1})
+	return out
+}()
+
+// probeResult is what the detection found for one vacuum.
+type probeResult struct {
+	Model string   `json:"model"`
+	FW    string   `json:"fw,omitempty"`
+	Props []string `json:"props"` // "siid.piid" of the properties that answered with a value
+	Auto  []string `json:"auto"`  // keys of the settings list (4/50) the device has
+	At    int64    `json:"at"`    // Unix time of the detection
+
+	set  map[propRef]bool
+	auto map[string]bool
+}
+
+func (p *probeResult) index() {
+	p.set = map[propRef]bool{}
+	for _, s := range p.Props {
+		if r, ok := parsePropKey(s); ok {
+			p.set[r] = true
+		}
+	}
+	p.auto = map[string]bool{}
+	for _, k := range p.Auto {
+		p.auto[k] = true
+	}
+}
+
+func propKey(r propRef) string { return fmt.Sprintf("%d.%d", r.siid, r.piid) }
+
+func parsePropKey(s string) (propRef, bool) {
+	var r propRef
+	n, err := fmt.Sscanf(s, "%d.%d", &r.siid, &r.piid)
+	return r, err == nil && n == 2
+}
+
+// has says whether the device has the property; a nil result (no detection)
+// has nothing.
+func (p *probeResult) has(r propRef) bool { return p != nil && p.set[r] }
+
+func (p *probeResult) hasAuto(key string) bool { return p != nil && p.auto[key] }
+
+// newProbeResult makes a result from its parts (tests, detection).
+func newProbeResult(model, fw string, present []propRef, auto []string) *probeResult {
+	p := &probeResult{Model: model, FW: fw, At: time.Now().Unix()}
+	for _, r := range present {
+		p.Props = append(p.Props, propKey(r))
+	}
+	sort.Strings(p.Props)
+	p.Auto = append(p.Auto, auto...)
+	sort.Strings(p.Auto)
+	p.index()
+	return p
+}
+
+// settingKeys reads the keys of the settings list (4/50): a JSON list of
+// {"k": key, "v": value} (Tasshack _auto_switch_settings_changed) or one such
+// object.
+func parseSettings(s string) map[string]float64 {
+	out := map[string]float64{}
+	s = strings.TrimSpace(s)
+	if len(s) < 3 {
+		return out
+	}
+	type kv struct {
+		K string  `json:"k"`
+		V float64 `json:"v"`
+	}
+	var list []kv
+	if err := json.Unmarshal([]byte(s), &list); err != nil {
+		var one kv
+		if err := json.Unmarshal([]byte(s), &one); err != nil || one.K == "" {
+			return out
+		}
+		list = []kv{one}
+	}
+	for _, e := range list {
+		if e.K != "" {
+			out[e.K] = e.V
+		}
+	}
+	return out
+}
+
+// runProbe asks the device for every candidate. It returns nil without an error
+// if the answer is not conclusive (the state property 2/1 is missing: the
+// device did not really answer); an error if a request failed.
+func runProbe(ctx context.Context, cli rpc, model, fw string) (*probeResult, error) {
+	vals, err := getProperties(ctx, cli, probeCandidates)
+	if err != nil {
+		return nil, err
+	}
+	var present []propRef
+	for _, r := range probeCandidates {
+		if v, ok := vals[r]; ok && v.ok() {
+			present = append(present, r)
+		}
+	}
+	var auto []string
+	if v, ok := vals[propRef{4, 50}]; ok && v.ok() {
+		if s, ok := v.value.(string); ok {
+			for k := range parseSettings(s) {
+				auto = append(auto, k)
+			}
+		}
+	}
+	res := newProbeResult(model, fw, present, auto)
+	if !res.has(propRef{2, 1}) {
+		return nil, nil
+	}
+	return res, nil
+}
+
+// probeMaxAge: a stored detection older than this is repeated (a firmware
+// update the plugin could not see, e.g. over the cloud without a version).
+const probeMaxAge = 30 * 24 * time.Hour
+
+// probeFile holds the detections, one per vacuum. It is a file of its own in
+// the data directory (devices.json is not touched), mode 0600.
+const probeFile = "probe.json"
+
+type probeStore struct {
+	dir string
+	mu  sync.Mutex
+}
+
+type probeFileData struct {
+	Version int                     `json:"version"`
+	Devices map[string]*probeResult `json:"devices"`
+}
+
+func (s *probeStore) read() probeFileData {
+	f := probeFileData{Version: 1, Devices: map[string]*probeResult{}}
+	if s == nil || s.dir == "" {
+		return f
+	}
+	raw, err := os.ReadFile(filepath.Join(s.dir, probeFile))
+	if err != nil {
+		return f
+	}
+	var g probeFileData
+	if json.Unmarshal(raw, &g) != nil || g.Devices == nil {
+		return f // unreadable: detect again
+	}
+	return g
+}
+
+// load returns the stored detection of the device if it is still valid for
+// model and firmware.
+func (s *probeStore) load(did, model, fw string) *probeResult {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.read().Devices[did]
+	if p == nil || p.Model != model || p.FW != fw || len(p.Props) == 0 {
+		return nil
+	}
+	if time.Since(time.Unix(p.At, 0)) > probeMaxAge {
+		return nil
+	}
+	p.index()
+	return p
+}
+
+// save stores the detection (atomically; other devices' entries are kept).
+func (s *probeStore) save(did string, p *probeResult) error {
+	if s == nil || s.dir == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.read()
+	f.Devices[did] = p
+	raw, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	return writePrivate(s.dir, probeFile, raw)
+}
+
+// loadAny returns the stored detection of the device whatever its firmware
+// (for a device that cannot be reached right now: only to show its functions
+// as unavailable).
+func (s *probeStore) loadAny(did, model string) *probeResult {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.read().Devices[did]
+	if p == nil || p.Model != model || len(p.Props) == 0 {
+		return nil
+	}
+	p.index()
+	return p
+}
+
+// forget removes the stored detection of a device.
+func (s *probeStore) forget(did string) error {
+	if s == nil || s.dir == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.read()
+	if _, ok := f.Devices[did]; !ok {
+		return nil
+	}
+	delete(f.Devices, did)
+	raw, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	return writePrivate(s.dir, probeFile, raw)
+}
+
+var errNoProbe = errors.New("the device did not answer the detection")

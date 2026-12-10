@@ -189,6 +189,9 @@ func (h *handler) actionRemove(payload json.RawMessage) (json.RawMessage, error)
 	if err := h.out.RemoveDevice(p.DID); err != nil {
 		h.out.Logf("warn", "removing the device failed: %v", err)
 	}
+	if err := h.probes.forget(p.DID); err != nil {
+		h.out.Logf("warn", "removing the stored detection failed: %v", err)
+	}
 	return json.RawMessage(`{}`), nil
 }
 

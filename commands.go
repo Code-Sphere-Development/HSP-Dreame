@@ -44,6 +44,13 @@ func (r *runner) command(ctx context.Context, extCapID, name string, args map[st
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 
+	if spec.cmd != nil { // a capability of the catalog (catalog.go) brings its own handler
+		r.mu.Lock()
+		pr := r.pr
+		r.mu.Unlock()
+		return spec.cmd(&cmdEnv{ctx: ctx, r: r, cli: cli, spec: spec, vals: r.snapshot(), pr: pr}, name, args)
+	}
+
 	var act *actRef
 	switch spec.cap.Key {
 	case "vacuum":

@@ -31,6 +31,20 @@ type actRef struct{ siid, aiid int }
 // python-miio uses 15, Dreame firmware is happier with fewer.
 const maxPropsPerCall = 10
 
+// maxPropsPerCloudCall is the block size over the cloud: Tasshack's
+// _request_properties asks for 15 properties per call (max_properties) there.
+const maxPropsPerCloudCall = 15
+
+// batcher is implemented by a link that wants another block size than
+// maxPropsPerCall.
+type batcher interface{ batchSize() int }
+
+// bulkProps are the properties whose value is a long JSON text (the settings
+// list 4/50, the do-not-disturb tasks 5/4, the off-peak charging 3/3): Tasshack
+// (BULK_PROPERTIES) never mixes them with others, and so does this plugin: each
+// one is asked for in a call of its own.
+var bulkProps = map[propRef]bool{{4, 50}: true, {5, 4}: true, {3, 3}: true}
+
 // propValue is the outcome for one property: its value, or the device's
 // error code if it did not deliver one.
 type propValue struct {
@@ -52,10 +66,28 @@ func (v propValue) num() (float64, bool) {
 // code.
 func getProperties(ctx context.Context, r rpc, refs []propRef) (map[propRef]propValue, error) {
 	out := make(map[propRef]propValue, len(refs))
-	for start := 0; start < len(refs); start += maxPropsPerCall {
-		end := min(start+maxPropsPerCall, len(refs))
-		params := make([]map[string]any, 0, end-start)
-		for _, p := range refs[start:end] {
+	size := maxPropsPerCall
+	if b, ok := r.(batcher); ok && b.batchSize() > 0 {
+		size = b.batchSize()
+	}
+	var plain, bulk []propRef
+	for _, p := range refs {
+		if bulkProps[p] {
+			bulk = append(bulk, p)
+		} else {
+			plain = append(plain, p)
+		}
+	}
+	var blocks [][]propRef
+	for start := 0; start < len(plain); start += size {
+		blocks = append(blocks, plain[start:min(start+size, len(plain))])
+	}
+	for _, p := range bulk {
+		blocks = append(blocks, []propRef{p})
+	}
+	for _, block := range blocks {
+		params := make([]map[string]any, 0, len(block))
+		for _, p := range block {
 			params = append(params, map[string]any{"did": p.did(), "siid": p.siid, "piid": p.piid})
 		}
 		raw, err := r.Call(ctx, "get_properties", params)
@@ -114,8 +146,24 @@ func setProperty(ctx context.Context, r rpc, p propRef, value any) error {
 
 // callAction runs a MIoT action without parameters and checks its code.
 func callAction(ctx context.Context, r rpc, a actRef) error {
+	return callActionIn(ctx, r, a, nil)
+}
+
+// actionArg is one input of an action: the property ID (piid) it is for and
+// its value (Tasshack's call_action payload: [{"piid": .., "value": ..}]).
+type actionArg struct {
+	PIID  int
+	Value any
+}
+
+// callActionIn runs a MIoT action with inputs and checks its code.
+func callActionIn(ctx context.Context, r rpc, a actRef, in []actionArg) error {
+	args := []any{}
+	for _, x := range in {
+		args = append(args, map[string]any{"piid": x.PIID, "value": x.Value})
+	}
 	raw, err := r.Call(ctx, "action", map[string]any{
-		"did": fmt.Sprintf("call-%d-%d", a.siid, a.aiid), "siid": a.siid, "aiid": a.aiid, "in": []any{}})
+		"did": fmt.Sprintf("call-%d-%d", a.siid, a.aiid), "siid": a.siid, "aiid": a.aiid, "in": args})
 	if err != nil {
 		return err
 	}

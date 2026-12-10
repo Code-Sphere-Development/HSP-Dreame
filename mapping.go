@@ -115,9 +115,26 @@ func (p profile) refs() refs {
 // readList is every property the poll reads for this model, in a stable
 // order.
 func (r refs) readList() []propRef {
+	return append(r.fastList(), r.slowList()...)
+}
+
+// fastList is what every poll reads: state, error, battery, charging, the
+// settings that change with a cleaning and the running values.
+func (r refs) fastList() []propRef {
 	out := []propRef{r.state, r.errCode, r.battery, r.charging}
-	for _, p := range []*propRef{r.suction, r.water, r.waterRaw, r.cleanModeRaw, r.dnd,
-		r.cleaningTime, r.cleanedArea, r.totalTime, r.totalCount, r.totalArea} {
+	for _, p := range []*propRef{r.suction, r.water, r.waterRaw, r.cleanModeRaw, r.cleaningTime, r.cleanedArea} {
+		if p != nil {
+			out = append(out, *p)
+		}
+	}
+	return out
+}
+
+// slowList is what changes rarely (wear parts, totals, do not disturb): it is
+// read every slowEvery.
+func (r refs) slowList() []propRef {
+	var out []propRef
+	for _, p := range []*propRef{r.dnd, r.totalTime, r.totalCount, r.totalArea} {
 		if p != nil {
 			out = append(out, *p)
 		}
@@ -128,12 +145,46 @@ func (r refs) readList() []propRef {
 	return out
 }
 
+// restrict removes what the detection did not find on the device: a function
+// the device does not answer is not offered.
+func (r *refs) restrict(pr *probeResult) {
+	if pr == nil {
+		return
+	}
+	for _, f := range []**propRef{&r.suction, &r.water, &r.waterRaw, &r.cleanModeRaw, &r.dnd, &r.cleaningTime, &r.cleanedArea,
+		&r.totalTime, &r.totalCount, &r.totalArea} {
+		if *f != nil && !pr.has(**f) {
+			*f = nil
+		}
+	}
+	// Total cleanings, area and time come together.
+	if r.totalCount == nil || r.totalArea == nil || r.totalTime == nil {
+		r.totalCount, r.totalArea, r.totalTime = nil, nil, nil
+	}
+	if r.cleaningTime == nil || r.cleanedArea == nil {
+		r.cleaningTime, r.cleanedArea = nil, nil
+	}
+	var keep []consumable
+	for _, c := range r.consumables {
+		if pr.has(c.pct) && pr.has(c.hours) {
+			keep = append(keep, c)
+		}
+	}
+	r.consumables = keep
+}
+
 // capSpec describes one capability: how its state is derived from the
 // polled values. state returns the reported object, false if the values
 // needed are missing (the capability then becomes unavailable).
 type capSpec struct {
 	cap   pluginsdk.Capability // ExternalID set by the caller
 	state func(v map[propRef]propValue) (map[string]any, bool)
+
+	// The following belong to the catalog (catalog.go); the base profile leaves
+	// them empty (it is read through refs.readList and handled in commands.go).
+	need []propRef // real properties the state is derived from
+	slow bool      // changes rarely: read every slowEvery, not with every poll
+	cmd  func(e *cmdEnv, name string, args map[string]any) error
 }
 
 type values = map[propRef]propValue
@@ -199,7 +250,16 @@ func selectSpec(key string, p propRef, options []string, offset int, labels map[
 // specs returns the capabilities of the model, in the order they are shown.
 // The device-level texts (model, firmware) come from info.
 func (p profile) specs(locale string, info deviceInfo) []capSpec {
+	return p.specsFor(locale, info, nil)
+}
+
+// specsFor is specs for a device the detection looked at: the base functions
+// the device does not answer are left out and the catalog's capabilities are
+// added.
+func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []capSpec {
+	p = p.detected(pr)
 	r := p.refs()
+	r.restrict(pr)
 	var out []capSpec
 	add := func(s capSpec) { out = append(out, s) }
 
@@ -229,12 +289,14 @@ func (p profile) specs(locale string, info deviceInfo) []capSpec {
 		})
 	}
 	add(textSensor("state", false, stateLabels(locale), stateValue))
+	// The error as text (Tasshack's error table; code 0 is "no error", a code
+	// the table lacks is "Error <n>"); the number stays in the state as "code".
 	add(textSensor("error", false, errorLabels(locale), func(v values) (map[string]any, bool) {
 		c, ok := codeOf(v, r.errCode)
 		if !ok {
 			return nil, false
 		}
-		return map[string]any{"value": strconv.Itoa(c), "code": c}, true
+		return map[string]any{"value": errorName(locale, c), "code": c}, true
 	}))
 	add(numSensor("battery", "%", "battery", false, false, r.battery))
 	add(capSpec{
@@ -296,10 +358,33 @@ func (p profile) specs(locale string, info deviceInfo) []capSpec {
 		fw := info.FW
 		add(textSensor("firmware", true, nil, func(values) (map[string]any, bool) { return map[string]any{"value": fw}, true }))
 	}
+	if pr != nil {
+		out = mergeCatalog(out, buildCatalog(&buildEnv{pr: pr, locale: locale, lifting: pr.has(propRef{4, 25}) && pr.has(propRef{15, 3}),
+			noPad: p.has(fNoMopPad)}))
+	}
 	for i := range out {
 		out[i].cap.Name = capName(locale, out[i].cap.Key)
 	}
 	return out
+}
+
+// mergeCatalog adds the catalog's capabilities after the base ones; one with
+// the key of a base capability replaces it (the do-not-disturb switch on
+// devices with the task list).
+func mergeCatalog(base, extra []capSpec) []capSpec {
+	idx := map[string]int{}
+	for i, s := range base {
+		idx[s.cap.Key] = i
+	}
+	for _, s := range extra {
+		if i, ok := idx[s.cap.Key]; ok {
+			base[i] = s
+			continue
+		}
+		idx[s.cap.Key] = len(base)
+		base = append(base, s)
+	}
+	return base
 }
 
 // flagOf reads a switch property: a bool, or a number (0/1).

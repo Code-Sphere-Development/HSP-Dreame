@@ -127,7 +127,9 @@ func TestFirstRoundReportsDeviceAndStates(t *testing.T) {
 	}
 	want := "vacuum,locate,state,error,battery,charging,suction,water_volume,cleaning_time,cleaned_area," +
 		"main_brush_life,main_brush_hours,side_brush_life,side_brush_hours,filter_life,filter_hours," +
-		"total_cleanings,total_area,total_time,dnd,model,firmware"
+		"total_cleanings,total_area,total_time,dnd,model,firmware," +
+		// what the detection adds for a device that answers these (catalog.go)
+		"charging_status,mapping_time,reset_main_brush,reset_side_brush,reset_filter,clear_warning"
 	if got := strings.Join(capKeys(d), ","); got != want {
 		t.Errorf("capabilities\n got %s\nwant %s", got, want)
 	}
@@ -161,7 +163,7 @@ func TestFirstRoundReportsDeviceAndStates(t *testing.T) {
 	checks := map[string]map[string]any{
 		"vacuum":          {"state": "charging", "code": 6.0},
 		"state":           {"value": "charging", "code": 6.0},
-		"error":           {"value": "0", "code": 0.0},
+		"error":           {"value": "Kein Fehler", "code": 0.0},
 		"battery":         {"value": 87.0},
 		"charging":        {"on": true},
 		"suction":         {"option": "standard"},
@@ -285,7 +287,7 @@ func TestStateAndErrorFollowTheDevice(t *testing.T) {
 	if st := r.state("vacuum"); st.reported["state"] != "error" || st.reported["code"] != 4.0 {
 		t.Errorf("vacuum %+v", st)
 	}
-	if st := r.state("error"); st.reported["value"] != "12" {
+	if st := r.state("error"); st.reported["value"] != "Hauptbürste blockiert" || st.reported["code"] != 12.0 {
 		t.Errorf("error %+v", st)
 	}
 	if st := r.state("charging"); st.reported["on"] != false {
@@ -331,6 +333,8 @@ func TestOnlyChangesAreReported(t *testing.T) {
 
 func TestRefusedPropertyMakesOnlyThatCapabilityUnavailable(t *testing.T) {
 	r := newRig(t, "dreame.vacuum.p2029", "de")
+	r.round() // the detection sees the filter
+	r.h.runner().slowEvery = time.Nanosecond
 	props := plainProps()
 	delete(props, propRef{11, 1}) // the device answers -4001 for the filter
 	r.f.setProps(props)
@@ -578,7 +582,7 @@ func TestModelsWithoutAFunctionDoNotOfferIt(t *testing.T) {
 	r.round()
 	d := r.out.device()
 	got := strings.Join(capKeys(d), ",")
-	if got != "vacuum,state,error,battery,charging,suction,model,firmware" {
+	if got != "vacuum,state,error,battery,charging,suction,model,firmware,charging_status,clear_warning" {
 		t.Errorf("capabilities %s", got)
 	}
 	if err := r.command("vacuum", "stop", nil); err != nil {
@@ -600,9 +604,11 @@ func TestModelsWithoutAFunctionDoNotOfferIt(t *testing.T) {
 
 func TestUnknownModelOffersTheBasicsOnly(t *testing.T) {
 	r := newRig(t, "dreame.vacuum.zz9999", "de")
+	// A device of an unknown model that answers only the basics.
+	r.f.setProps(map[propRef]any{{2, 1}: 6.0, {2, 2}: 0.0, {3, 1}: 87.0, {3, 2}: 1.0, {4, 2}: 12.0, {4, 3}: 20.0, {4, 4}: 1.0})
 	r.round()
 	got := strings.Join(capKeys(r.out.device()), ",")
-	if got != "vacuum,locate,state,error,battery,charging,suction,cleaning_time,cleaned_area,model,firmware" {
+	if got != "vacuum,locate,state,error,battery,charging,suction,cleaning_time,cleaned_area,model,firmware,charging_status,mapping_time,clear_warning" {
 		t.Errorf("capabilities %s", got)
 	}
 	if st := r.state("vacuum"); st.avail != pluginsdk.Available {

@@ -225,6 +225,15 @@ var errorText = map[int][2]string{
 	230: {"Interner Fehler", "Internal error"}, 1000: {"Rückkehr zur Station fehlgeschlagen", "Return to charge failed"},
 }
 
+// errorName is the text of a fault code in the locale: the table's text, or
+// "Fehler <n>" / "Error <n>" for a code it does not know.
+func errorName(locale string, code int) string {
+	if t, ok := errorText[code]; ok {
+		return pick(locale, t[0], t[1])
+	}
+	return pick(locale, "Fehler ", "Error ") + strconv.Itoa(code)
+}
+
 // errorLabels is value_labels of the error sensor: the code as text (the
 // reported value) -> description.
 func errorLabels(locale string) map[string]string {

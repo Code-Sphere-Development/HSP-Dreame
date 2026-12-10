@@ -121,6 +121,7 @@ type dreameDevice struct {
 	Model      string
 	BindDomain string
 	MAC        string
+	Ver        string // firmware version ("ver" of the device list, like Tasshack's DreameVacuumDeviceInfo.firmware_version)
 }
 
 // flexString reads a JSON string or number as text (device IDs are numbers
@@ -607,6 +608,7 @@ func (a *dreameAccount) devices(ctx context.Context) ([]dreameDevice, error) {
 					} `json:"deviceInfo"`
 					BindDomain string `json:"bindDomain"`
 					MAC        string `json:"mac"`
+					Ver        string `json:"ver"`
 				} `json:"records"`
 			} `json:"page"`
 		} `json:"data"`
@@ -623,7 +625,7 @@ func (a *dreameAccount) devices(ctx context.Context) ([]dreameDevice, error) {
 		if name == "" {
 			name = strings.TrimSpace(r.DeviceInfo.DisplayName)
 		}
-		list = append(list, dreameDevice{DID: string(r.DID), Name: name, Model: r.Model, BindDomain: r.BindDomain, MAC: r.MAC})
+		list = append(list, dreameDevice{DID: string(r.DID), Name: name, Model: r.Model, BindDomain: r.BindDomain, MAC: r.MAC, Ver: r.Ver})
 	}
 	return list, nil
 }

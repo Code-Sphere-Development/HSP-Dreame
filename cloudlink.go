@@ -80,7 +80,7 @@ func (l *cloudLink) identify(ctx context.Context) (deviceInfo, string, error) {
 		l.mu.Lock()
 		l.host = d.BindDomain
 		l.mu.Unlock()
-		return deviceInfo{Model: strings.ToLower(d.Model), MAC: d.MAC}, cloudPrefix + l.did, nil
+		return deviceInfo{Model: strings.ToLower(d.Model), MAC: d.MAC, FW: d.Ver}, cloudPrefix + l.did, nil
 	}
 	return deviceInfo{}, "", errDeviceGone
 }
@@ -127,3 +127,7 @@ func withDID(m map[string]any, did string) map[string]any {
 	out["did"] = did
 	return out
 }
+
+// batchSize: the cloud takes larger blocks (Tasshack asks for 15 properties
+// per call); fewer calls are fewer requests against the cloud's rate limits.
+func (l *cloudLink) batchSize() int { return maxPropsPerCloudCall }

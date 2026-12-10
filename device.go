@@ -17,6 +17,10 @@ const (
 	// failuresBeforeUnavailable: a failed poll (three datagram attempts
 	// each) keeps the last values until this many in a row have failed.
 	failuresBeforeUnavailable = 2
+	// slowEveryDefault: wear parts, totals, firmware and settings are read this
+	// often (the 15 s of a cloud poll would be wasted requests for them; the
+	// cloud has rate limits).
+	slowEveryDefault = 5 * time.Minute
 	// roundTimeout bounds one poll.
 	roundTimeout = 60 * time.Second
 	// commandTimeout bounds a command; the core waits 10 seconds for it.
@@ -102,6 +106,9 @@ type runner struct {
 
 	refresh chan struct{} // asks the loop to poll now
 
+	probes    *probeStore   // stored detections (nil: kept in memory only)
+	slowEvery time.Duration // how often the rarely changing values are read (0: slowEveryDefault)
+
 	mu        sync.Mutex // everything below
 	connected bool       // device known and reported
 	extID     string     // external device ID (decimal miIO device ID)
@@ -111,6 +118,13 @@ type runner struct {
 	specs     map[string]capSpec // by external capability ID
 	order     []string
 	sent      map[string]string // external capability ID -> last report ("" = nothing sent / unknown)
+	pr        *probeResult      // what the detection found (nil: none, the model table alone)
+	lifting   bool              // layout of the packed cleaning mode
+	vals      values            // the last values read (and the virtual ones derived from them)
+	fastList  []propRef         // read with every poll
+	slowList  []propRef         // read every slowEvery
+	lastSlow  time.Time
+	slowDue   bool // a command asked for the rarely changing values soon
 	fails     int
 	kind      string // outcome class of the last round, for one warning per change
 	lastErr   string
@@ -193,18 +207,49 @@ func (r *runner) connect(ctx context.Context) error {
 			// The cloud cannot be asked, but the vacuum is known from an earlier
 			// run: report its functions (as unavailable, by the caller) so the
 			// core does not keep showing old values.
-			_ = r.announce(deviceInfo{Model: r.hintMod}, r.hintExt, false)
+			hint := deviceInfo{Model: r.hintMod}
+			_ = r.announce(hint, r.hintExt, false, r.probes.loadAny(r.hintExt, r.hintMod))
 		}
 		return err
 	}
-	return r.announce(info, ext, true)
+	pr, err := r.detect(ctx, info, ext)
+	if err != nil {
+		return err
+	}
+	return r.announce(info, ext, true, pr)
+}
+
+// detect finds out what the device has (probe.go): the stored detection if
+// model and firmware are unchanged, else it asks the device and stores the
+// answer. nil without an error: the detection is not possible (a legacy model,
+// or the device did not answer conclusively); the model table alone is used.
+func (r *runner) detect(ctx context.Context, info deviceInfo, ext string) (*probeResult, error) {
+	if profileFor(info.Model).layout != layoutDreame {
+		return nil, nil
+	}
+	if p := r.probes.load(ext, info.Model, info.FW); p != nil {
+		return p, nil
+	}
+	p, err := runProbe(ctx, r.cli, info.Model, info.FW)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		r.out.Logf("warn", "the detection of the vacuum's functions was not conclusive: only the model table is used")
+		return nil, nil
+	}
+	if err := r.probes.save(ext, p); err != nil {
+		r.out.Logf("warn", "the detection could not be stored: %v", err)
+	}
+	r.out.Logf("info", "detected %d properties and %d settings of the vacuum", len(p.Props), len(p.Auto))
+	return p, nil
 }
 
 // announce reports the device with the functions of its model; connected says
 // whether the device was actually reached (false: only known from the store).
-func (r *runner) announce(info deviceInfo, ext string, connected bool) error {
+func (r *runner) announce(info deviceInfo, ext string, connected bool, pr *probeResult) error {
 	prof := profileFor(info.Model)
-	specs := prof.specs(r.locale, info)
+	specs := prof.specsFor(r.locale, info, pr)
 
 	dev := pluginsdk.Device{ExternalID: ext, Name: r.cfg.Name, Manufacturer: "Dreame", Model: info.Model}
 	if r.cfg.Host != "" {
@@ -230,9 +275,46 @@ func (r *runner) announce(info deviceInfo, ext string, connected bool) error {
 		}
 	}
 	r.prevID = ""
+	rf := prof.detected(pr).refs()
+	rf.restrict(pr)
+	fast, slow := rf.fastList(), rf.slowList()
+	seen := map[propRef]bool{}
+	for _, l := range [][]propRef{fast, slow} {
+		for _, p := range l {
+			seen[p] = true
+		}
+	}
+	// What the catalog's capabilities read joins the lists (once).
+	for _, id := range order {
+		sp := byID[id]
+		for _, p := range sp.need {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			if sp.slow {
+				slow = append(slow, p)
+			} else {
+				fast = append(fast, p)
+			}
+		}
+	}
+	// A property that one capability reads fast and another slow is read fast.
+	slowOnly := slow[:0:0]
+	inFast := map[propRef]bool{}
+	for _, p := range fast {
+		inFast[p] = true
+	}
+	for _, p := range slow {
+		if !inFast[p] {
+			slowOnly = append(slowOnly, p)
+		}
+	}
 	r.mu.Lock()
-	r.connected, r.extID, r.prof, r.rf, r.info = connected, ext, prof, prof.refs(), info
+	r.connected, r.extID, r.prof, r.rf, r.info = connected, ext, prof, rf, info
 	r.specs, r.order, r.sent = byID, order, map[string]string{}
+	r.pr, r.lifting = pr, pr.has(propRef{4, 25}) && pr.has(propRef{15, 3})
+	r.fastList, r.slowList, r.vals, r.lastSlow, r.slowDue = fast, slowOnly, values{}, time.Time{}, false
 	r.mu.Unlock()
 	if connected && !prof.known {
 		r.out.Logf("info", "model %q is not in the mapping table: only the basic functions are offered", info.Model)
@@ -395,14 +477,63 @@ func (r *runner) poll(ctx context.Context) error {
 		}
 	}
 	r.mu.Lock()
-	list := r.rf.readList()
+	list := append([]propRef(nil), r.fastList...)
+	every := r.slowEvery
+	if every <= 0 {
+		every = slowEveryDefault
+	}
+	doSlow := r.slowDue || r.lastSlow.IsZero() || time.Since(r.lastSlow) >= every
+	if doSlow {
+		list = append(list, r.slowList...)
+	}
+	lifting := r.lifting
 	r.mu.Unlock()
-	vals, err := getProperties(ctx, cli, list)
+	got, err := getProperties(ctx, cli, list)
 	if err != nil {
 		return err
 	}
-	r.report(vals)
+	r.mu.Lock()
+	for _, p := range list {
+		v, ok := got[p]
+		if !ok {
+			v = propValue{code: errNotAnswered} // the answer left it out: never keep an old value
+		}
+		r.vals[p] = v
+	}
+	if doSlow {
+		r.lastSlow, r.slowDue = time.Now(), false
+	}
+	derive(r.vals, lifting)
+	snap := make(values, len(r.vals))
+	for k, v := range r.vals {
+		snap[k] = v
+	}
+	r.mu.Unlock()
+	r.report(snap)
 	return nil
+}
+
+// errNotAnswered is the code of a property the answer did not mention.
+const errNotAnswered = -99999
+
+// refreshSoon asks for the rarely changing values too with the next polls (a
+// command may have changed one) and polls now and once more shortly after.
+func (r *runner) refreshSoon() {
+	r.mu.Lock()
+	r.slowDue = true
+	r.mu.Unlock()
+	r.pokeSoon()
+}
+
+// snapshot is a copy of the values read last.
+func (r *runner) snapshot() values {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(values, len(r.vals))
+	for k, v := range r.vals {
+		out[k] = v
+	}
+	return out
 }
 
 // report sends the state of every capability whose report changed.
@@ -506,6 +637,7 @@ func (r *runner) status() map[string]any {
 		if r.prof.known {
 			out["mapping"] = "table"
 		}
+		out["detected"] = r.pr != nil // the functions come from what the device answered
 	}
 	if !r.lastOK.IsZero() {
 		out["last_ok"] = r.lastOK.UTC().Format(time.RFC3339)

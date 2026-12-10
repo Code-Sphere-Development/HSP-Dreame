@@ -41,6 +41,7 @@ type handler struct {
 	entries     []vacuumEntry    // the vacuums added in the UI (devices.json)
 	slots       map[string]*slot // by device ID, or legacyKey
 	dataDir     string
+	probes      *probeStore // the detections of what the vacuums have (probe.json)
 	cloud       map[string]*cloudSession
 	pendingPrev string
 	acct        atomic.Pointer[dreameAccount] // the signed-in Dreamehome account (nil: none); atomic so the output guard can read it while h.mu is held
@@ -78,6 +79,7 @@ func (h *handler) start(ctx context.Context, out sink, raw json.RawMessage) erro
 	h.poll = defaultPollSeconds
 	h.slots = map[string]*slot{}
 	h.cloud = map[string]*cloudSession{}
+	h.probes = &probeStore{dir: h.dataDir}
 	entries, err := store{h.dataDir}.load()
 	if err != nil {
 		out.Logf("warn", "Dreame plugin: the saved vacuums cannot be read: %v", err)
@@ -228,6 +230,7 @@ func (h *handler) startLocked(key string, w wanted) {
 		r.find = h.findByID
 		r.moved = h.deviceMoved
 	}
+	r.probes = h.probes
 	sl := &slot{r: r, cfg: w.cfg, want: w.want, cloudDID: w.cloudDID, stop: func() {}}
 	h.slots[key] = sl
 	if h.manual {

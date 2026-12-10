@@ -22,6 +22,7 @@ const (
 	fStop4                         // action 4/2 (stop the task)
 	fLocate                        // action 7/1
 	fSuction2                      // suction level at 2/3 (only where 4/4 is missing)
+	fNoMopPad                      // the mop pad is no wear part of the model (not offered even if the device answers)
 )
 
 // layout is the siid/piid arrangement of a model family.
@@ -68,6 +69,11 @@ var modelGroups = []struct {
 	{fAllCommon | fSuction2 | fCleanMode | fSensor, layoutDreame, []string{"r2216o"}},
 	{fAllCommon | fSuction2 | fCleanMode | fSensor | fMopPad, layoutDreame, []string{
 		"r2215", "r2228o", "r2228z", "r2232a", "r2232c", "r2233", "r2235", "r2246", "r2247", "r2251o"}},
+	// r2469x (L10s Ultra Gen 2): not from a MIoT specification but from what
+	// Home Assistant's Tasshack integration shows for the device: suction at 4/4,
+	// totals, brushes, filter and sensor cleaning, the packed cleaning mode of the
+	// self-wash base, and no mop pad as a wear part.
+	{fAllCommon | fCleanMode | fSensor | fNoMopPad, layoutDreame, []string{"r2469x"}},
 	// p2156: the spec lists only state, battery, suction at 2/3 and two actions.
 	{fPause | fSuction2, layoutDreame, []string{"p2156"}},
 	{fSuction4 | fDND | fTotals | fBrushes | fPause | fLocate, layoutLegacy, []string{"ma1808", "mb1808", "mc1808", "md1808"}},
@@ -91,6 +97,32 @@ func profileFor(model string) profile {
 		return p
 	}
 	return profile{model: model, layout: layoutDreame, feat: featBase}
+}
+
+// detected adds to the features of the model what the detection found: the
+// groups of properties the device answers. A model of the table keeps its
+// features (and the detection removes what the device does not answer); an
+// unknown model gets its features from the detection alone.
+func (p profile) detected(pr *probeResult) profile {
+	if pr == nil || p.layout != layoutDreame {
+		return p
+	}
+	has := pr.has
+	add := func(ok bool, f feature) {
+		if ok {
+			p.feat |= f
+		}
+	}
+	add(has(propRef{4, 4}), fSuction4)
+	add(!has(propRef{4, 4}) && has(propRef{2, 3}), fSuction2)
+	add(has(propRef{4, 5}), fWater)
+	add(has(propRef{4, 25}), fCleanMode) // the packed cleaning mode: Tasshack ties it to the self-wash base
+	add(has(propRef{5, 1}), fDND)
+	add(has(propRef{12, 3}) && has(propRef{12, 4}) && has(propRef{12, 2}), fTotals)
+	add(has(propRef{9, 2}) && has(propRef{10, 2}) && has(propRef{11, 1}), fBrushes)
+	add(has(propRef{16, 1}), fSensor)
+	add(has(propRef{18, 1}) && !p.has(fNoMopPad), fMopPad)
+	return p
 }
 
 // knownModels returns the models of the table (for the README and tests).
