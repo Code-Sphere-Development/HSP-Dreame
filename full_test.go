@@ -812,6 +812,29 @@ func TestMergeProbe(t *testing.T) {
 	}
 }
 
+// A layout learned later (first run: 15/3 timed out) is a different
+// detection, so the vacuum is announced again with it.
+func TestSameProbeComparesLift(t *testing.T) {
+	a := newProbeResult("m", "1", []propRef{{2, 1}}, nil)
+	b := newProbeResult("m", "1", []propRef{{2, 1}}, nil)
+	if !sameProbe(a, b) {
+		t.Fatal("equal detections differ")
+	}
+	no, yes := false, true
+	b.Lift = &no
+	if sameProbe(a, b) {
+		t.Error("unknown and known layout count as the same")
+	}
+	a.Lift = &yes
+	if sameProbe(a, b) {
+		t.Error("different layouts count as the same")
+	}
+	a.Lift = &no
+	if !sameProbe(a, b) {
+		t.Error("same layout counts as different")
+	}
+}
+
 func TestTableFunctionsAreNeverRemovedByTheDetection(t *testing.T) {
 	// p2029 has brushes and totals in the table; the device (here) denies them clearly.
 	props := map[propRef]any{{2, 1}: 6.0, {2, 2}: 0.0, {3, 1}: 80.0, {3, 2}: 1.0, {4, 2}: 1.0, {4, 3}: 2.0, {4, 4}: 1.0}

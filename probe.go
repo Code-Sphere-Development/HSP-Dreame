@@ -255,7 +255,19 @@ func sameProbe(a, b *probeResult) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return strings.Join(a.Props, ",") == strings.Join(b.Props, ",") && strings.Join(a.Auto, ",") == strings.Join(b.Auto, ",")
+	// Lift counts too: a layout learned on a later run (after a timeout on
+	// 15/3 or 4/45) must lead to a new announcement, or the packed functions
+	// stay unavailable until the next reconnect.
+	return strings.Join(a.Props, ",") == strings.Join(b.Props, ",") && strings.Join(a.Auto, ",") == strings.Join(b.Auto, ",") &&
+		sameLift(a.Lift, b.Lift)
+}
+
+// sameLift compares two optional lifting layouts.
+func sameLift(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // probeMaxAge: a stored detection older than this is repeated (a firmware
