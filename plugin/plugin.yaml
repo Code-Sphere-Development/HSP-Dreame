@@ -1,6 +1,6 @@
 id: dreame
 name: {de: Dreame Saugroboter, en: Dreame Vacuum}
-version: 0.2.2
+version: 0.3.0
 protocol: 1
 executable: plugin-dreame   # built by `make build` (go build .)
 config_schema: schema.json
@@ -22,7 +22,7 @@ ui:
   add_device:   # the entry in the central "Gerät hinzufügen" dialog
     page: add
     title: {de: Dreame-Saugroboter hinzufügen, en: Add a Dreame vacuum}
-    description: {de: Saugroboter im Netzwerk suchen oder über das Mi-Home-Konto übernehmen – ohne eine IP-Adresse eingeben zu müssen, en: Search the network for vacuums or take them over from the Mi Home account – without having to enter an IP address}
+    description: {de: Saugroboter im Netzwerk suchen, über das Konto der Dreame-App (Dreamehome) einbinden oder über das Mi-Home-Konto übernehmen – ohne eine IP-Adresse eingeben zu müssen, en: Search the network for vacuums, add them through the Dreame app account (Dreamehome) or take them over from the Mi Home account – without having to enter an IP address}
     icon: "mdi:robot-vacuum"
   actions:   # all admin-only: they list, add and remove vacuums, search the network and sign in to the cloud
     - {id: status, min: admin}
@@ -31,5 +31,5 @@ ui:
     - {id: remove, min: admin}
     - {id: discover, min: admin}   # miIO hello broadcast on the private IPv4 networks
     - {id: add, min: admin}
-    - {id: cloud_login, min: admin}   # the password is used for this call only
+    - {id: cloud_login, min: admin}   # provider dreamehome (Dreame app) or xiaomi (Mi Home); the password is used for this call only
     - {id: add_cloud, min: admin}

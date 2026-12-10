@@ -1,13 +1,16 @@
 // @ts-nocheck -- plain browser JS served as-is by the core
 // dreame-page: the vacuums of this system (overview, remove) and, inside the
 // "Gerät hinzufügen" dialog, the two ways to add one (dreame-add-page): search
-// the local network, or sign in to the Mi Home cloud account. The plugin
-// validates everything again; DOM is built with createElement/textContent
-// only. The page never sees a token: the cloud login keeps the tokens in the
-// plugin and hands out a session ID; the password is sent once and dropped.
+// the local network, or sign in to a cloud account: the Dreame app (Dreamehome,
+// the vacuum is then controlled through the Dreame cloud) or Mi Home (only to
+// read address and token for the local way). The plugin validates everything
+// again; DOM is built with createElement/textContent only. The page never sees
+// a token: the cloud login keeps the tokens in the plugin and hands out a
+// session ID; the password is sent once and dropped.
 const PLUGIN_ID = 'dreame';
 const REFRESH_MS = 5000;
-const REGIONS = ['de', 'cn', 'us', 'sg', 'ru', 'i2'];
+const REGIONS = ['de', 'cn', 'us', 'sg', 'ru', 'i2']; // Mi Home
+const DREAME_REGIONS = ['eu', 'cn', 'us', 'ru', 'sg', 'kr', 'by']; // Dreame app
 
 let texts = {};
 
@@ -56,17 +59,39 @@ function errorCode(e) {
   return code.startsWith('plugin_') ? code.slice('plugin_'.length) : code;
 }
 
-function errorText(e) {
+/** A translated text, or undefined if there is none (tr itself falls back to the key). */
+function lookup(key, params) {
+  const v = tr(key, params);
+  return v === key ? undefined : v;
+}
+
+/**
+ * The text of an error. provider ('dreamehome' | 'xiaomi') picks the wording of the
+ * cloud errors. The plugin's messages for login_failed and cloud_unreachable end in a
+ * parenthesis with a short safe detail ("code 70016", "step 2, timeout"); it is shown
+ * next to the translated text.
+ */
+function errorText(e, provider) {
   const code = errorCode(e);
-  if (code === 'cloud_unexpected') {
+  const message = e && e.message ? String(e.message) : '';
+  const paren = (/\(([^()]*)\)\s*$/.exec(message) || [])[1];
+  const detail = paren ? ` (${paren})` : '';
+  const dh = provider === 'dreamehome';
+  let msg;
+  if (code === 'login_failed') {
+    msg = dh ? lookup('dreame.err.login_failed.dreamehome', { detail }) : lookup('dreame.err.login_failed.xiaomi', { detail });
+  } else if (code === 'cloud_unreachable') {
+    msg = dh ? lookup('dreame.err.cloud_unreachable.dreamehome', { detail }) : lookup('dreame.err.cloud_unreachable.xiaomi', { detail });
+  } else if (code === 'cloud_unexpected') {
     // the server's message is a fixed, safe text ("unexpected answer in step 2 (...)"); shown as plain text
-    const detail = e && e.message ? String(e.message) : '';
-    const key = detail ? 'dreame.err.cloud_unexpected' : 'dreame.err.cloud_error';
-    const msg = tr(key, { detail });
-    if (msg !== key) return msg;
+    msg = message
+      ? (dh ? lookup('dreame.err.cloud_unexpected.dreamehome', { detail: message }) : lookup('dreame.err.cloud_unexpected.xiaomi', { detail: message }))
+      : lookup('dreame.err.cloud_error');
   }
-  if (code && texts[`dreame.err.${code}`] !== undefined) return texts[`dreame.err.${code}`];
-  return e && e.message ? e.message : String(e);
+  if (msg !== undefined) return msg;
+  const known = code ? lookup(`dreame.err.${code}`) : undefined;
+  if (known !== undefined) return known;
+  return message || String(e);
 }
 
 /** Enter in a text field of box runs fn (no form submit in the sandbox). */
@@ -101,6 +126,8 @@ const style = `
   .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
   .meta { color: var(--color-text-muted, #888); font-size: .85rem; }
   .error { color: var(--color-problem, #c00); }
+  .badge { display: inline-block; padding: .05rem .5rem; border-radius: 999px; border: 1px solid var(--color-border, #8884); font-size: .8rem; }
+  .badge.cloud { border-color: var(--color-accent, #0c625c); color: var(--color-accent, #0c625c); }
   .ok { color: var(--color-accent, #080); }
   .notice { border: 1px solid var(--color-warn, #b80); border-radius: .5rem; padding: .6rem .75rem; background: color-mix(in srgb, var(--color-warn, #b80) 15%, transparent); }
   .table-wrap { overflow-x: auto; }
@@ -184,20 +211,23 @@ class DreamePage extends HTMLElement {
     const th = (k) => el('th', { textContent: tr(k) });
     const rows = list.map((v) => {
       const online = v.online === null || v.online === undefined ? tr('dreame.ui.online.unknown') : tr(v.online ? 'dreame.ui.online.yes' : 'dreame.ui.online.no');
-      const status = [online, v.shadowed ? tr('dreame.ui.shadowed') : ''].filter(Boolean).join(' · ');
-      return el('tr', {}, el('td', { textContent: v.name }), el('td', { textContent: v.model || '' }), el('td', { textContent: v.host }),
-        el('td', { textContent: status }), el('td', { textContent: `${tr(`dreame.ui.source.${v.source}`)} · ${tr('dreame.ui.token_set')}` }),
+      const cloud = v.kind === 'dreamehome';
+      const status = [online, v.needs_login ? tr('dreame.ui.needs_login') : '', v.shadowed ? tr('dreame.ui.shadowed') : ''].filter(Boolean).join(' · ');
+      const kind = el('span', { className: cloud ? 'badge cloud' : 'badge', textContent: cloud ? tr('dreame.ui.kind.dreamehome') : tr('dreame.ui.kind.local') });
+      const stored = cloud ? tr('dreame.ui.account_saved') : tr('dreame.ui.token_set');
+      return el('tr', {}, el('td', { textContent: v.name }), el('td', { textContent: v.model || '' }), el('td', {}, kind), el('td', { textContent: v.host || '–' }),
+        el('td', { textContent: status }), el('td', { textContent: `${tr(`dreame.ui.source.${v.source}`)} · ${stored}` }),
         el('td', { className: 'actions' }, ...this.actionsOf(v)));
     });
     return el('div', { className: 'table-wrap' }, el('table', {},
-      el('thead', {}, el('tr', {}, th('dreame.ui.col.name'), th('dreame.ui.col.model'), th('dreame.ui.col.host'), th('dreame.ui.col.status'), th('dreame.ui.col.source'), el('th'))),
+      el('thead', {}, el('tr', {}, th('dreame.ui.col.name'), th('dreame.ui.col.model'), th('dreame.ui.col.kind'), th('dreame.ui.col.host'), th('dreame.ui.col.status'), th('dreame.ui.col.source'), el('th'))),
       el('tbody', {}, ...rows)));
   }
 
   actionsOf(v) {
     if (v.source === 'config') return [el('span', { className: 'meta', textContent: tr('dreame.ui.in_config') })];
     if (this.confirmDID === v.did) {
-      return [el('span', { textContent: tr('dreame.ui.remove_confirm', { name: v.name }) }),
+      return [el('span', { textContent: tr('dreame.ui.remove_confirm', { name: v.name }) + (v.kind === 'dreamehome' ? ` ${tr('dreame.ui.remove_cloud_hint')}` : '') }),
         button(tr('dreame.ui.remove_yes'), () => this.remove(v), 'danger'),
         button(tr('dreame.ui.remove_no'), () => { this.confirmDID = null; this.render(); })];
     }
@@ -225,7 +255,7 @@ class DreameAddPage extends HTMLElement {
   found = null; // null: not searched yet
   searching = false;
   sel = null; // the found device being taken over: {ip, did, name, token, error}
-  cloud = { username: '', password: '', region: 'de' };
+  cloud = { provider: 'dreamehome', username: '', password: '', region: 'eu' };
   cloudBusy = false;
   cloudResult = null; // {session, vacuums} or {verification: url}
   busy = false;
@@ -332,21 +362,40 @@ class DreameAddPage extends HTMLElement {
 
   cloudSection() {
     const c = this.cloud;
+    const dh = c.provider === 'dreamehome';
     const mk = (name, type, label, props = {}) => {
       const input = el('input', { type, value: c[name], autocomplete: type === 'password' ? 'current-password' : 'username', spellcheck: false, ...props });
       input.disabled = this.cloudBusy;
       input.addEventListener('input', () => { c[name] = input.value; });
-      return el('label', { className: 'field' }, el('span', { className: 'meta', textContent: tr(label) }), input);
+      return el('label', { className: 'field' }, el('span', { className: 'meta', textContent: label }), input);
     };
-    const region = el('select', {}, ...REGIONS.map((r) => el('option', { value: r, textContent: tr(`dreame.add.region.${r}`), selected: r === c.region })));
+    const provider = el('select', {},
+      el('option', { value: 'dreamehome', textContent: tr('dreame.add.provider.dreamehome'), selected: dh }),
+      el('option', { value: 'xiaomi', textContent: tr('dreame.add.provider.xiaomi'), selected: !dh }));
+    provider.disabled = this.cloudBusy;
+    provider.addEventListener('change', () => {
+      c.provider = provider.value;
+      c.region = c.provider === 'dreamehome' ? 'eu' : 'de';
+      this.cloudResult = null;
+      this.message = null;
+      this.render();
+    });
+    const regions = dh
+      ? DREAME_REGIONS.map((r) => el('option', { value: r, textContent: tr(`dreame.add.dregion.${r}`), selected: r === c.region }))
+      : REGIONS.map((r) => el('option', { value: r, textContent: tr(`dreame.add.region.${r}`), selected: r === c.region }));
+    const region = el('select', {}, ...regions);
     region.disabled = this.cloudBusy;
     region.addEventListener('change', () => { c.region = region.value; });
     const submit = button(this.cloudBusy ? tr('dreame.add.logging_in') : tr('dreame.add.login'), () => this.login(), 'primary');
     submit.disabled = this.cloudBusy;
-    const form = el('div', {}, mk('username', 'text', 'dreame.add.username'), mk('password', 'password', 'dreame.add.password'),
+    const form = el('div', {},
+      el('label', { className: 'field' }, el('span', { className: 'meta', textContent: tr('dreame.add.provider') }), provider),
+      el('p', { className: 'meta', textContent: tr('dreame.add.which_account') }),
+      mk('username', 'text', dh ? tr('dreame.add.username.dreamehome') : tr('dreame.add.username.xiaomi')), mk('password', 'password', tr('dreame.add.password')),
       el('label', { className: 'field' }, el('span', { className: 'meta', textContent: tr('dreame.add.region') }), region), el('div', { className: 'row' }, submit));
     onEnter(form, () => this.login());
-    const kids = [el('h3', { textContent: tr('dreame.add.cloud_title') }), el('p', { className: 'meta', textContent: tr('dreame.add.cloud_hint') }), form];
+    const kids = [el('h3', { textContent: tr('dreame.add.cloud_title') }),
+      el('p', { className: 'meta', textContent: dh ? tr('dreame.add.cloud_hint.dreamehome') : tr('dreame.add.cloud_hint.xiaomi') }), form];
     const r = this.cloudResult;
     if (r && r.verification !== undefined) {
       const note = el('p', { className: 'notice', role: 'status', textContent: tr('dreame.add.verification') });
@@ -358,16 +407,19 @@ class DreameAddPage extends HTMLElement {
       if (r.vacuums.length === 0) kids.push(el('p', { className: 'meta', textContent: tr('dreame.add.cloud_empty') }));
       else {
         kids.push(el('h3', { textContent: tr('dreame.add.cloud_list') }));
-        const rows = r.vacuums.map((v) => {
+        const rows = [...r.vacuums].sort((a, b) => collator.compare(a.name, b.name) || collator.compare(a.did, b.did)).map((v) => {
           const act = v.known ? el('span', { className: 'meta', textContent: tr('dreame.add.known') })
             : !v.has_token ? el('span', { className: 'meta', textContent: tr('dreame.add.cloud_no_token') })
               : button(tr('dreame.add.cloud_add'), () => this.addCloud(v), 'primary');
-          return el('tr', { className: v.known ? 'known' : '' }, el('td', { textContent: v.name }), el('td', { textContent: v.model }),
-            el('td', { textContent: v.ip || tr('dreame.add.cloud_no_ip') }), el('td', {}, act));
+          const cells = [el('td', { textContent: v.name }), el('td', { textContent: v.model })];
+          if (!r.dreamehome) cells.push(el('td', { textContent: v.ip || tr('dreame.add.cloud_no_ip') }));
+          return el('tr', { className: v.known ? 'known' : '' }, ...cells, el('td', {}, act));
         });
         const th = (k) => el('th', { textContent: tr(k) });
+        const head = [th('dreame.ui.col.name'), th('dreame.ui.col.model')];
+        if (!r.dreamehome) head.push(th('dreame.add.col.ip'));
         kids.push(el('div', { className: 'table-wrap' }, el('table', {},
-          el('thead', {}, el('tr', {}, th('dreame.ui.col.name'), th('dreame.ui.col.model'), th('dreame.add.col.ip'), el('th'))),
+          el('thead', {}, el('tr', {}, ...head, el('th'))),
           el('tbody', {}, ...rows))));
       }
     }
@@ -376,18 +428,19 @@ class DreameAddPage extends HTMLElement {
 
   async login() {
     const c = this.cloud;
+    const provider = c.provider;
     this.message = null;
     this.cloudResult = null;
     this.cloudBusy = true;
     this.render();
     try {
-      const res = await call('cloud_login', { username: c.username.trim(), password: c.password, region: c.region });
+      const res = await call('cloud_login', { provider, username: c.username.trim(), password: c.password, region: c.region });
       c.password = ''; // the password is not kept in the page either
       if (res.status === 'verification_required') this.cloudResult = { verification: res.url || '' };
-      else this.cloudResult = { session: res.session, vacuums: res.vacuums || [] };
+      else this.cloudResult = { session: res.session, vacuums: res.vacuums || [], dreamehome: provider === 'dreamehome' };
     } catch (e) {
       c.password = '';
-      this.message = { kind: 'error', text: errorText(e) };
+      this.message = { kind: 'error', text: errorText(e, provider) };
     }
     this.cloudBusy = false;
     this.render();

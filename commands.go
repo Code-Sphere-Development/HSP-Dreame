@@ -14,7 +14,8 @@ import (
 func sdkError(err error) error {
 	var de *deviceError
 	switch {
-	case errors.Is(err, errTimeout), errors.Is(err, errDeviceChanged):
+	case errors.Is(err, errTimeout), errors.Is(err, errDeviceChanged),
+		errors.Is(err, errUnreachable), errors.Is(err, errReauth), errors.Is(err, errDeviceGone): // the cloud cannot be reached, the sign-in is gone
 		return pluginsdk.ErrUnavailable
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return pluginsdk.ErrUnavailable

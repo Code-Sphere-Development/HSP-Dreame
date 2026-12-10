@@ -424,7 +424,10 @@ func (m *multi) addDreame(cloudDID string) map[string]any {
 	return added
 }
 
-const fdExt = "dh--1234567"
+const (
+	fdExt          = "dh--1234567"
+	reauthReasonDE = "Dreamehome-Anmeldung abgelaufen: auf der Dreame-Plugin-Seite erneut anmelden"
+)
 
 func TestDreameLoginListsOnlyVacuumsAndStoresNothingYet(t *testing.T) {
 	fd := newFakeDreame(t)
@@ -542,7 +545,7 @@ func TestDreameExpiredRefreshTokenMakesTheVacuumUnavailableWithAReason(t *testin
 	fd.rejectRef = true
 	m.roundAll()
 	st := m.out.state(fdExt + "-battery")
-	if st.avail != pluginsdk.Unavailable || st.reason != "reauth_required" {
+	if st.avail != pluginsdk.Unavailable || st.reason != reauthReasonDE {
 		t.Errorf("%+v", st)
 	}
 	logs := strings.Join(m.out.logLines(), "\n")
@@ -561,6 +564,12 @@ func TestDreameExpiredRefreshTokenMakesTheVacuumUnavailableWithAReason(t *testin
 	}
 	if err := m.h.Command(m.ctx, fdExt+"-vacuum", "start", nil); err == nil {
 		t.Error("a command was accepted without a sign-in")
+	}
+	if got := sdkError(fmt.Errorf("x: %w", errReauth)); got != pluginsdk.ErrUnavailable {
+		t.Errorf("sdkError %v", got)
+	}
+	if got := sdkError(&unreachableError{Step: 3, Kind: "timeout"}); got != pluginsdk.ErrUnavailable {
+		t.Errorf("sdkError %v", got)
 	}
 	// logging in again brings it back
 	fd.rejectRef = false
@@ -595,7 +604,7 @@ func TestDreameRestartWithDeadSignInReportsUnavailableFromTheStore(t *testing.T)
 		r.round(ctx)
 	}
 	st := out.state(fdExt + "-battery")
-	if st.avail != pluginsdk.Unavailable || st.reason != "reauth_required" {
+	if st.avail != pluginsdk.Unavailable || st.reason != reauthReasonDE {
 		t.Errorf("%+v", st)
 	}
 }
@@ -918,5 +927,19 @@ func TestXiaomiErrorsCarryCodeStepAndKind(t *testing.T) {
 	_, err = m.act("cloud_login", map[string]any{"username": fxUser, "password": fxPassword})
 	if errCode(err) != "cloud_unreachable" || !asSDK(err, &e) || e.Message != "the cloud could not be reached (step 1, connect)" {
 		t.Errorf("%v", err)
+	}
+}
+
+func TestReasonTextFollowsTheLocale(t *testing.T) {
+	r := &runner{locale: "en"}
+	if got := r.reasonText("reauth_required"); !strings.Contains(got, "sign in again") {
+		t.Error(got)
+	}
+	r.locale = "de"
+	if got := r.reasonText("reauth_required"); got != reauthReasonDE {
+		t.Error(got)
+	}
+	if got := r.reasonText(pluginsdk.ReasonNoResponse); got != pluginsdk.ReasonNoResponse {
+		t.Error("an SDK reason was rewritten")
 	}
 }

@@ -1,9 +1,12 @@
 # HSP-Dreame
 
-Dreame-Saugroboter-Plugin für HomeSphere. Es steuert Dreame-Saugroboter **lokal** über das miIO-Protokoll (UDP, Port 54321) und
-die MIoT-Eigenschaften und -Aktionen des Modells: Zustand, Akku, Start, Pause, Stopp, Rückkehr zur Station, Orten, Saugstufe,
-Wassermenge, Verbrauchsteile und Zähler für Dashboards und Automationen. Plugin-ID: `dreame`. Hinzugefügt werden die Roboter über „Gerät hinzufügen“: per **Suche im Netzwerk** oder über das **Mi-Home-Konto** (einmalige Anmeldung,
-um IP-Adresse und Token zu lesen; das Passwort wird nicht gespeichert). Der laufende Betrieb braucht keine Cloud.
+Dreame-Saugroboter-Plugin für HomeSphere. Es steuert Dreame-Saugroboter **lokal** über das miIO-Protokoll (UDP, Port 54321) oder, wenn
+der Roboter in der **Dreame-App** (Dreamehome-Konto) eingerichtet ist, über die **Dreame-Cloud**, jeweils mit denselben
+MIoT-Eigenschaften und -Aktionen des Modells: Zustand, Akku, Start, Pause, Stopp, Rückkehr zur Station, Orten, Saugstufe,
+Wassermenge, Verbrauchsteile und Zähler für Dashboards und Automationen. Plugin-ID: `dreame`. Hinzugefügt werden die Roboter über
+„Gerät hinzufügen“: per **Suche im Netzwerk**, über das **Dreame-App-Konto (Dreamehome)** oder über das **Mi-Home-Konto** (einmalige
+Anmeldung, um IP-Adresse und Token für den lokalen Betrieb zu lesen). Das Passwort wird nie gespeichert. Nur der Dreamehome-Weg braucht im
+laufenden Betrieb die Cloud.
 
 > **Ungetestet am echten Gerät.** Die Tests laufen ausschließlich gegen Fakes auf Loopback (siehe unten). Die Zuordnung der
 > MIoT-Adressen stammt aus den öffentlichen MIoT-Spezifikationen der Modelle (miot-spec.org) und der Dokumentation der
@@ -78,9 +81,11 @@ die übrigen Funktionen bleiben nutzbar.
 
 ## Einrichtung
 
-Saugroboter werden in HomeSphere über **„Gerät hinzufügen“ → Dreame-Saugroboter hinzufügen** angelegt, mehrere sind möglich. Man muss
-keine IP-Adresse kennen. Es gibt zwei Wege; beide enden im selben Speicher (`devices.json` im Datenordner des Plugins, Rechte `0600`),
-je Saugroboter ein Gerät (Kennung = miIO-Geräte-ID).
+Saugroboter werden in HomeSphere über **„Gerät hinzufügen“ → Dreame-Saugroboter hinzufügen** angelegt, mehrere sind möglich, auch
+gemischt lokal und über die Cloud. Man muss keine IP-Adresse kennen. Es gibt zwei Wege; beide enden im selben Speicher (`devices.json`
+im Datenordner des Plugins, Rechte `0600`), je Saugroboter ein Gerät (Kennung = miIO-Geräte-ID, bei Dreamehome `dh-<Cloud-Geräte-ID>`).
+Welches Konto gemeint ist, hängt von der App ab, mit der der Roboter eingerichtet wurde: **Dreame-App → „Dreame-App (Dreamehome)“**,
+Mi Home / Xiaomi Home → „Mi Home / Xiaomi Home“. Ein Mi-Home-Konto lässt sich nicht für die Dreame-App benutzen und umgekehrt.
 
 ### Weg 1: im Netzwerk suchen
 
@@ -93,10 +98,53 @@ Die Suche findet alle miIO-Geräte des Netzes; das Plugin nimmt nur Dreame-Saugr
 
 ### Weg 2: mit Cloud-Konto anmelden
 
-Der Abschnitt „Mit Cloud-Konto anmelden“ meldet sich **einmalig** im Xiaomi-Konto an (Mi Home / Xiaomi Home; Region wählbar: Europa `de`,
+Der Abschnitt „Mit Cloud-Konto anmelden“ fragt zuerst nach der **Kontoart**:
+
+#### Dreame-App (Dreamehome)
+
+Meldet sich mit E-Mail oder Telefonnummer, Passwort und Server-Region (Europa `eu`, China `cn`, USA `us`, Russland `ru`, Singapur `sg`,
+Südkorea `kr`, Belarus `by`) im Dreamehome-Konto an, listet die Saugroboter des Kontos auf (`dreame.vacuum.*`, `mova.vacuum.*`,
+`trouver.vacuum.*`) und bindet den gewählten ein. Der Roboter wird dann **über die Dreame-Cloud** abgefragt und gesteuert (HTTPS zu
+`<region>.iot.dreame.tech:13267`, MIoT `get_properties` / `set_properties` / `action` wie lokal); er braucht dafür keine Verbindung zum
+Heimnetz des Plugins, wohl aber das Internet. Die Funktionen sind dieselben wie lokal (gleiche Modelltabelle).
+
+- **Gespeichert wird:** das Passwort **nicht**. In `dreamehome.json` im Datenordner (Rechte `0600`, atomar geschrieben) liegen nur der
+  Refresh-Token und was die späteren Anfragen brauchen: Server-Region, `tenant_id`, `uid`, `region`/`lang`/`country` aus der Antwort und
+  drei Fingerabdruck-Werte (aus dem Konto-Namen abgeleitete Hashes, nicht der Name selbst). Der Zugriffs-Token lebt nur im Speicher und wird
+  nach einem Neustart über den Refresh-Token erneuert. `devices.json` führt den Roboter als `"source":"dreamehome"` mit `cloud_did`, ohne
+  Host und Token.
+- Diese Werte stehen in **keinem** Log, Fehlertext, Zustand, Geräteattribut, in keiner Aktionsantwort und nicht auf der Seite; die
+  Schutzschicht entfernt Zugriffs- und Refresh-Token zusätzlich aus allem, was ans Log oder an den Kern geht. Die Anmeldung wird erst beim
+  Hinzufügen des ersten Roboters gespeichert; vorher liegt sie nur zehn Minuten im Speicher (Sitzungskennung).
+- **Es gibt ein Konto.** Eine neue Dreamehome-Anmeldung ersetzt die gespeicherte; Roboter, die das neue Konto nicht kennt, melden „nicht mehr
+  im Dreamehome-Konto“. Entfernt man den **letzten** Dreamehome-Roboter in der Übersicht, löscht das Plugin `dreamehome.json` (und damit den
+  Refresh-Token); das ist zugleich das „Abmelden“. Lokale und Mi-Home-Roboter berührt das nicht.
+- **Abgelaufene Anmeldung:** Die Zugriffs-Token werden automatisch erneuert (kurz vor Ablauf und nach einem 401 der Cloud). Lehnt die Cloud
+  den Refresh-Token ab (Passwortänderung, Abmeldung in der App, Ablauf), werden alle Funktionen des Roboters mit dem Grund „Dreamehome-Anmeldung
+  abgelaufen: auf der Dreame-Plugin-Seite erneut anmelden“ „nicht verfügbar“; die Übersicht zeigt „Anmeldung erforderlich“. Das Plugin
+  fragt dann nicht weiter nach (kein Dauerfeuer auf den Anmeldeserver), bis man sich über „Gerät hinzufügen“ erneut anmeldet und den
+  Roboter wieder hinzufügt. Das gilt auch nach einem Neustart: aus dem gespeicherten Modell werden die Funktionen trotzdem als „nicht
+  verfügbar“ gemeldet, statt alte Werte stehen zu lassen.
+- **Abfrageintervall:** für Cloud-Roboter mindestens 15 Sekunden, auch wenn `poll_seconds` kleiner ist. Die Integration von Tasshack fragt
+  alle 5–10 Sekunden, bekommt Änderungen aber zusätzlich per MQTT-Push; den hat dieses Plugin nicht. Befehle gehen sofort raus und stoßen
+  eine Abfrage an. Lesende Anfragen werden nach einem Netzwerkfehler, 429, 502, 503 oder 504 einmal wiederholt, Befehle (`action`,
+  `set_properties`) nie.
+- **Protokoll:** nachgebaut nach dem Quellcode von
+  [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum), `custom_components/dreame_vacuum/dreame/protocol.py`, Klasse
+  `DreameVacuumDreameHomeCloudProtocol` (Stand `fec086caf064f2681e8bcc7be20a0d0ef54f444d`): OAuth-Token-Endpunkt
+  `/dreame-auth/oauth/token` (Passwort als `MD5(Passwort + Salt)`, Basic-Authorization der App, Tenant-Header, Refresh-Grant), Geräteliste
+  `/dreame-user-iot/iotuserbind/device/listV2`, Befehle `/dreame-iot-com-<bindDomain-Präfix>/device/sendCommand` mit signiertem JSON-Rumpf.
+  Die App-Konstanten (Salt, Client-Zugang, Signaturschlüssel) stehen dort in einer komprimierten Tabelle und sind im Code kommentiert.
+  Das Verfahren ist nicht offiziell dokumentiert und kann sich ändern; Dreame kann Clients außerhalb der App aussperren.
+  Die Tests laufen nur gegen einen `httptest`-Fake, nie gegen Dreame (Anmeldung, Refresh, Geräteliste, signierter Befehl, abgelaufener
+  Token, 401, 5xx, Zeitüberschreitung).
+
+#### Mi Home / Xiaomi Home
+
+Meldet sich **einmalig** im Xiaomi-Konto an (Region wählbar: Europa `de`,
 China `cn`, USA `us`, Singapur `sg`, Russland `ru`, Indien `i2`), liest die Dreame-Saugroboter des Kontos samt lokaler IP-Adresse und
 Token und listet sie auf; „Hinzufügen“ übernimmt einen davon, ohne dass man etwas tippt. Kennt die Cloud die lokale Adresse nicht, sucht das
-Plugin den Roboter über die Geräte-ID im Netz.
+Plugin den Roboter über die Geräte-ID im Netz. Der Roboter wird danach **lokal** gesteuert.
 
 - Das **Passwort** wird nur für diese Anmeldung benutzt (als MD5-Wert, wie der Anmeldedienst es verlangt) und nirgends gespeichert, geloggt
   oder zurückgegeben; auch die Sitzungsdaten der Anmeldung (`ssecurity`, `serviceToken`) werden nach dem Lesen der Geräteliste verworfen.
@@ -108,12 +156,22 @@ Plugin den Roboter über die Geräte-ID im Netz.
   oft keinen Token und sind dann nicht hinzufügbar.
 - Das Anmeldeverfahren ist das der Xiaomi-Cloud-Token-Werkzeuge (`serviceLogin`, `serviceLoginAuth2`, signierte, RC4-verschlüsselte
   Anfrage); es ist nicht offiziell dokumentiert und kann sich ändern. Die Tests laufen nur gegen einen Fake der Endpunkte, nie gegen Xiaomi.
-- **Dreamehome-Cloud:** nicht unterstützt. Die Dreamehome-App führt die Geräte im Dreame-Konto, das keinen lokalen Token liefert; die
-  Geräte müssten zusätzlich in Mi Home eingebunden sein, oder man holt den Token mit einem Werkzeug (siehe unten) und nutzt Weg 1.
+- Meldet man hier das Konto der Dreame-App an, lehnt Xiaomi es ab: Das Konto der Dreame-App ist kein Mi-Home-Konto.
+
+#### Fehlermeldungen der Cloud-Anmeldung
+
+Beide Wege nennen bei einem Fehler die Stelle und die Art, nie URL, Anfrage-Inhalt, Antwort-Inhalt oder Token:
+
+- `login_failed` – Konto oder Passwort abgelehnt. Xiaomi: mit dessen `code` („code 70016“), Dreamehome: mit dem HTTP-Status („HTTP 400“).
+  Der Text weist darauf hin, dass das Mi-Home-Konto nicht das der Dreame-App ist (und umgekehrt).
+- `cloud_unreachable` – mit Schritt und Art: `dns` (Name nicht auflösbar), `connect` (keine Verbindung), `tls` (Zertifikatsfehler),
+  `timeout` oder `http <Status>` (z. B. 503, 429). Schritte Xiaomi: 1 Anmeldeseite, 2 Anmeldung, 3 Bestätigung/Sitzung, 4 Geräteliste.
+  Schritte Dreamehome: 1 Anmeldung/Token, 2 Geräteliste, 3 Befehl.
+- `cloud_unexpected` – die Cloud antwortete, aber nicht wie erwartet („unexpected answer in step 2 (code 0, HTTP 404)“).
 
 ### Token ohne Cloud-Anmeldung
 
-Für Weg 1 braucht man den Token von Hand. Ist der Roboter in **Xiaomi Home / Mi Home**, liest das Werkzeug
+Für Weg 1 braucht man den Token von Hand (mit dem Dreamehome-Konto entfällt das: dort steuert die Cloud). Ist der Roboter in **Xiaomi Home / Mi Home**, liest das Werkzeug
 [Xiaomi-cloud-tokens-extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor) die Token des eigenen Kontos aus (läuft auf
 dem eigenen Rechner). Bei Geräten nur in **Dreamehome** beschreibt die Dokumentation von
 [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) den Weg; das hängt vom Modell ab und wurde hier nicht geprüft. Der Token
@@ -122,8 +180,10 @@ entschlüsselte Fassung mit 32 Zeichen. Der Token ist ein Geheimnis: wer ihn ken
 
 ### Die Übersichtsseite
 
-Die Plugin-Seite „Dreame Saugroboter“ listet die Saugroboter sortiert nach Name mit Modell, IP-Adresse, Online-Zustand und „Token
-hinterlegt“ (der Token selbst wird nie angezeigt). „Entfernen“ (mit Rückfrage) löscht den Roboter und sein Gerät.
+Die Plugin-Seite „Dreame Saugroboter“ listet die Saugroboter sortiert nach Name mit Modell, Verbindung („Lokal (miIO)“ oder
+„Dreame-Cloud“), IP-Adresse (bei Cloud-Robotern „–“), Online-Zustand („Anmeldung erforderlich“, wenn die Dreamehome-Anmeldung abgelaufen
+ist) und „Token hinterlegt“ bzw. „Anmeldung gespeichert“ (die Geheimnisse selbst werden nie angezeigt). „Entfernen“ (mit Rückfrage) löscht
+den Roboter und sein Gerät; beim letzten Dreamehome-Roboter auch den gespeicherten Zugang.
 
 ### Ändert sich die IP-Adresse?
 
@@ -135,14 +195,15 @@ speichert sie. Antwortet unter der Adresse ein anderes Gerät, wird es nicht als
 
 Die Felder der Plugin-Konfiguration sind alle optional:
 
-- `poll_seconds`: Abfrageintervall in Sekunden, 5–3600, Standard 15 (gilt für alle Saugroboter),
+- `poll_seconds`: Abfrageintervall in Sekunden, 5–3600, Standard 15 (gilt für alle Saugroboter; Cloud-Roboter fragen höchstens alle 15 s),
 - `name`, `host`, `token`: **veraltet**, ein einzelner Saugroboter von Hand (Host und Token gehören zusammen). Er wird mit den hinzugefügten
   Robotern zusammengeführt; bei gleicher Adresse oder Geräte-ID gewinnt die Konfiguration, der gespeicherte Eintrag ist dann „verdeckt“.
   Ein so konfigurierter Roboter lässt sich in der Oberfläche nicht entfernen.
 
 Beim Start meldet sich das Plugin sofort bereit; die erste Verbindung (Handshake, `miIO.info`) läuft im Hintergrund, ein Gerät erscheint in
 HomeSphere, sobald der Roboter geantwortet hat. Die Plugin-Aktionen (alle nur Administratoren): `status` (Verbindungsstand je Roboter,
-ohne Adresse und Token), `refresh`, `list`, `remove`, `discover`, `add`, `cloud_login`, `add_cloud`.
+ohne Adresse und Token), `refresh`, `list`, `remove`, `discover`, `add`, `cloud_login` (`provider`: `dreamehome` oder `xiaomi`),
+`add_cloud`.
 
 ### Netzwerk und Docker
 
@@ -152,6 +213,8 @@ ohne Adresse und Token), `refresh`, `list`, `remove`, `discover`, `add`, `cloud_
   Heimnetz nicht. Dafür braucht der Container **Host-Netzwerk** (`network_mode: host`). Ohne Host-Netzwerk bleibt die Suche leer; Weg 2
   (Cloud) funktioniert trotzdem, ebenso das Hinzufügen mit bekannter IP-Adresse. Firewalls und VLANs müssen UDP 54321 zwischen Kern und
   Roboter erlauben.
+- **Dreamehome-Cloud:** ausgehend HTTPS (TCP 443 zum Port 13267) zu `<region>.iot.dreame.tech`; sonst nichts. Das Plugin-Manifest
+  deklariert keine Hosts, es gibt dort nichts einzutragen.
 - Dem Roboter besser eine feste Adresse geben (DHCP-Reservierung), auch wenn das Plugin ihn wiederfindet.
 
 ### Installation
@@ -171,6 +234,9 @@ Plattform (linux/amd64, linux/arm64 oder darwin/arm64 für die Entwicklung auf d
 - Antwortet unter der Adresse ein anderer Roboter (andere Geräte-ID), werden die Funktionen des alten Geräts „nicht verfügbar“, danach
   wird das neue Gerät angelegt und das alte entfernt.
 - Eine Eigenschaft, die der Roboter verweigert (Code ≠ 0), macht nur die zugehörige Funktion „nicht verfügbar“ (Grund `no_value`).
+- Cloud-Roboter: ein Netzwerkfehler, eine Antwort 429/5xx oder ein Roboter, der der Cloud nicht antwortet, verhält sich wie oben (Werte
+  bleiben stehen, nach der zweiten fehlgeschlagenen Abfrage „nicht verfügbar“, Grund `no_response`). Eine abgelaufene Anmeldung macht
+  die Funktionen sofort „nicht verfügbar“ (siehe Dreamehome oben).
 
 ## Grenzen
 
@@ -184,11 +250,18 @@ Plattform (linux/amd64, linux/arm64 oder darwin/arm64 für die Entwicklung auf d
 - **Die Token liegen im Klartext in `devices.json`** im Datenordner des Plugins (Rechte `0600`), nicht im versiegelten Konfigurationsspeicher
   des Kerns; dieser kann Geheimnisse nur auf oberster Ebene der Konfiguration versiegeln, nicht in Listen. Die Datei ist Teil einer
   Datensicherung des Datenordners.
-- **Nur lokal.** Roboter ohne lokale miIO-Schnittstelle oder Firmware, die sie sperrt, lassen sich nicht ansprechen; Geräte nur in der
-  Cloud ebenso wenig.
+- **Lokal oder Dreamehome-Cloud.** Roboter ohne lokale miIO-Schnittstelle oder mit Firmware, die sie sperrt, lassen sich nur über das
+  Dreamehome-Konto einbinden. Geräte nur in anderen Clouds (Mova- oder Trouver-App mit eigenem Konto) werden nicht unterstützt.
+- **Cloud: ein Konto, kein Push.** Eine Dreamehome-Anmeldung zurzeit; Änderungen kommen durch Abfragen (mindestens 15 s), nicht per MQTT-Push.
 - Die Reihenfolge der Auswahl-Optionen ist die Reihenfolge der Stufen (leise bis Turbo).
 
 ## Sicherheit
+
+Der Dreamehome-Refresh-Token liegt in `dreamehome.json` (Rechte `0600`, atomar geschrieben, nicht im versiegelten Konfigurationsspeicher des
+Kerns, aus demselben Grund wie die Geräte-Token) und wird nur an die Dreame-Cloud geschickt. Zugriffs- und Refresh-Token stehen in keinem
+Fehlertext, Log, Zustand oder in einer Aktionsantwort; die Schutzschicht entfernt sie zusätzlich. Das Passwort wird nie gespeichert. Wer
+den Datenordner lesen kann, kann sich mit dem Refresh-Token als das Dreamehome-Konto ausgeben, bis man sich in der App abmeldet oder das
+Passwort ändert.
 
 Der Token liegt in `devices.json` (Rechte `0600`, atomar geschrieben) oder, beim veralteten Einzelgerät, in der versiegelten Konfiguration, und wird nur zum Ableiten von Schlüssel und IV (MD5, wie das miIO-Protokoll es
 vorschreibt) und für die Prüfsumme verwendet. Er steht in keinem Fehlertext, Log, Zustand, Attribut oder in der Statusantwort; eine
@@ -215,12 +288,14 @@ use .
 replace github.com/Code-Sphere-Development/HomeSphere/sdk/go => /pfad/zu/HomeSphere/sdk/go
 ```
 
-Die Tests laufen gegen Fake-Geräte auf Loopback (`127.0.0.1`, UDP) und einen `httptest`-Fake der Xiaomi-Endpunkte, nie gegen einen echten
-Roboter oder die echte Cloud. Sie prüfen unter
+Die Tests laufen gegen Fake-Geräte auf Loopback (`127.0.0.1`, UDP) und `httptest`-Fakes der Xiaomi- und der Dreamehome-Endpunkte, nie gegen
+einen echten Roboter oder eine echte Cloud. Sie prüfen unter
 anderem Paketaufbau und Entschlüsselung gegen einen unabhängig (Python `hashlib` und `openssl`) berechneten Vektor, Handshake und Stempel,
 Zuordnung der Antworten über die Anfrage-ID, Wiederholungen, die JSON-Formen von `get_properties`, `set_properties` und `action`, die
 Modelltabelle samt Rückfall, die Zuordnung der Befehle zu siid/aiid, die Beschriftungen und dass Token und Passwort nirgends auftauchen, Hello-Broadcast-Suche, Cloud-Anmeldung samt Zwei-Schritt- und Falsch-Passwort-Zweig,
-RC4- und Signatur-Helfer gegen fest berechnete Vektoren, Hinzufügen, Entfernen, Speichern, mehrere Roboter und das Wiederfinden nach
+RC4- und Signatur-Helfer gegen fest berechnete Vektoren, die Dreamehome-Anmeldung samt Refresh, Token-Ablauf (mit simulierter Uhr), 401, 5xx,
+Zeitüberschreitung, Neustart ohne Passwort und Löschen des Zugangs, dass alte `devices.json`-Dateien unverändert geladen und geschrieben
+werden, Hinzufügen, Entfernen, Speichern, mehrere Roboter und das Wiederfinden nach
 Adressänderung.
 
 Die Modelltabelle (`models.go`) entstand aus den veröffentlichten MIoT-Spezifikationen: je Modell die Dienste und Eigenschaften der

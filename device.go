@@ -381,8 +381,28 @@ func (r *runner) send(id string, avail pluginsdk.Availability, reason string, st
 	}
 }
 
+// reasonText turns the plugin's own reasons into a sentence the user can act
+// on (the core shows a free-text reason as it is); the SDK's reasons stay keys.
+func (r *runner) reasonText(reason string) string {
+	en := strings.HasPrefix(r.locale, "en")
+	switch reason {
+	case "reauth_required":
+		if en {
+			return "Dreamehome sign-in expired: sign in again on the Dreame plugin page"
+		}
+		return "Dreamehome-Anmeldung abgelaufen: auf der Dreame-Plugin-Seite erneut anmelden"
+	case "device_not_found":
+		if en {
+			return "The vacuum is not in the Dreamehome account any more"
+		}
+		return "Der Saugroboter ist nicht mehr im Dreamehome-Konto"
+	}
+	return reason
+}
+
 // markUnavailable reports every capability as unavailable with the reason.
 func (r *runner) markUnavailable(reason string) {
+	reason = r.reasonText(reason)
 	r.mu.Lock()
 	order := r.order
 	r.mu.Unlock()

@@ -107,7 +107,7 @@ func TestManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := string(b)
-	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.2.2\n",
+	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.3.0\n",
 		"protocol: 1\n", "executable: plugin-dreame", "config_schema: schema.json", "translations: i18n"} {
 		if !strings.Contains(m, want) {
 			t.Errorf("plugin.yaml lacks %q", want)
@@ -135,20 +135,23 @@ func TestPageTextsAndErrorCodesAreTranslated(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := map[string]bool{}
-	for _, m := range regexp.MustCompile(`tr\('(dreame\.[a-z_.]+)'`).FindAllStringSubmatch(string(js), -1) {
+	for _, m := range regexp.MustCompile(`(?:tr|lookup)\('(dreame\.[a-z_.]+)'`).FindAllStringSubmatch(string(js), -1) {
 		keys[m[1]] = true
 	}
 	for _, m := range regexp.MustCompile("tr\\(`(dreame\\.[a-z_.]+)\\$\\{").FindAllStringSubmatch(string(js), -1) {
 		suffixes := []string{"de", "cn", "us", "sg", "ru", "i2"}
-		if strings.HasSuffix(m[1], "source.") {
+		switch {
+		case strings.HasSuffix(m[1], "source."):
 			suffixes = []string{"ui", "config"}
+		case strings.HasSuffix(m[1], "dregion."):
+			suffixes = []string{"eu", "cn", "us", "ru", "sg", "kr", "by"}
 		}
 		for _, suffix := range suffixes {
 			keys[m[1]+suffix] = true
 		}
 	}
 	goSrc := ""
-	for _, f := range []string{"actions.go"} {
+	for _, f := range []string{"actions.go", "dreame_actions.go"} {
 		b, _ := os.ReadFile(f)
 		goSrc += string(b)
 	}
