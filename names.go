@@ -225,23 +225,102 @@ var errorText = map[int][2]string{
 	230: {"Interner Fehler", "Internal error"}, 1000: {"Rückkehr zur Station fehlgeschlagen", "Return to charge failed"},
 }
 
-// errorName is the text of a fault code in the locale: the table's text, or
-// "Fehler <n>" / "Error <n>" for a code it does not know.
-func errorName(locale string, code int) string {
-	if t, ok := errorText[code]; ok {
-		return pick(locale, t[0], t[1])
-	}
-	return pick(locale, "Fehler ", "Error ") + strconv.Itoa(code)
+// errorIDs are the stable identifiers of the fault codes (Tasshack's
+// ERROR_CODE_TO_ERROR_NAME): what the error sensor reports.
+var errorIDs = map[int]string{
+	0: "no_error", 1: "drop", 2: "cliff", 3: "bumper", 4: "gesture", 5: "bumper_repeat", 6: "drop_repeat",
+	7: "optical_flow", 8: "no_box", 9: "no_tank_box", 10: "water_box_empty", 11: "box_full", 12: "brush",
+	13: "side_brush", 14: "fan", 15: "left_wheel_motor", 16: "right_wheel_motor", 17: "turn_suffocate",
+	18: "forward_suffocate", 19: "charger_get", 20: "battery_low", 21: "charge_fault", 22: "battery_percentage",
+	23: "heart", 24: "camera_occlusion", 25: "move", 26: "flow_shielding", 27: "infrared_shielding",
+	28: "charge_no_electric", 29: "battery_fault", 30: "fan_speed_error", 31: "left_wheell_speed",
+	32: "right_wheell_speed", 33: "bmi055_acce", 34: "bmi055_gyro", 35: "xv7001", 36: "left_magnet",
+	37: "right_magnet", 38: "flow_error", 39: "infrared_fault", 40: "camera_fault", 41: "strong_magnet",
+	42: "water_pump", 43: "rtc", 44: "auto_key_trig", 45: "p3v3", 46: "camera_idle", 47: "blocked",
+	48: "lds_error", 49: "lds_bumper", 50: "water_pump", 51: "filter_blocked", 54: "edge", 55: "carpet",
+	56: "laser", 57: "edge", 58: "ultrasonic", 59: "no_go_zone", 61: "route", 62: "route", 63: "blocked",
+	64: "blocked", 65: "restricted", 66: "restricted", 67: "restricted", 68: "remove_mop", 69: "mop_removed",
+	70: "mop_removed", 71: "mop_pad_stop_rotate", 72: "mop_pad_stop_rotate", 74: "mop_install_failed",
+	75: "low_battery_turn_off", 76: "dirty_tank_not_installed", 78: "robot_in_hidden_room",
+	79: "lds_failed_to_lift", 80: "robot_stuck", 81: "robot_stuck", 82: "slippery_floor", 84: "unknown",
+	85: "check_mop_install", 86: "dirty_water_tank_full", 88: "retractable_leg_stuck", 89: "internal_error",
+	90: "robot_stuck", 91: "robot_stuck_on_tables", 92: "robot_stuck_on_passage",
+	93: "robot_stuck_on_threshold", 94: "robot_stuck_on_low_lying_area", 95: "robot_stuck_on_ramp",
+	96: "robot_stuck_on_obstacle", 97: "robot_stuck_on_pet", 98: "robot_stuck_on_slippery_surface",
+	99: "robot_stuck_on_carpet", 101: "bin_full", 102: "bin_open", 103: "bin_open", 104: "bin_full",
+	105: "water_tank", 106: "dirty_water_tank", 107: "water_tank_dry", 108: "dirty_water_tank",
+	109: "dirty_water_tank_blocked", 110: "dirty_water_tank_pump", 111: "mop_pad", 112: "wet_mop_pad",
+	114: "clean_mop_pad", 116: "clean_tank_level", 117: "station_disconnected", 118: "dirty_tank_level",
+	119: "washboard_level", 120: "no_mop_in_station", 121: "dust_bag_full", 122: "unknown",
+	123: "self_test_failed", 124: "washboard_not_working", 125: "drainage_failed", 126: "mop_not_detected",
+	127: "mop_holder_error", 128: "dock_error", 129: "wash_failed", 200: "robot_stuck_on_curtain",
+	201: "edge_mop_stop_rotate", 202: "edge_mop_detached", 203: "chassis_lift_malfunction",
+	207: "internal_error", 209: "mop_cover_error", 210: "roller_mop_error", 212: "robotic_arm_stopped",
+	213: "onboard_water_tank_empty", 214: "onboard_dirty_water_tank_full", 215: "mop_not_installed",
+	217: "lds_error", 218: "roller_mop_error", 222: "fluffing_roller_error", 223: "mop_cover_error",
+	224: "mop_cover_error", 225: "roller_mop_error", 226: "blocked_by_obstacle", 227: "drainage_outlet_filter",
+	228: "main_wheels_error", 229: "internal_error", 230: "internal_error", 1000: "return_to_charge_failed",
 }
 
-// errorLabels is value_labels of the error sensor: the code as text (the
-// reported value) -> description.
-func errorLabels(locale string) map[string]string {
-	out := make(map[string]string, len(errorText))
-	for code, t := range errorText {
-		out[strconv.Itoa(code)] = pick(locale, t[0], t[1])
+// errorUnknown is the identifier of a code the table does not know.
+const errorUnknown = "unknown"
+
+func errorID(code int) string {
+	if id, ok := errorIDs[code]; ok {
+		return id
 	}
+	return errorUnknown
+}
+
+// errorLabels is value_labels of the error sensor: identifier -> text. It
+// covers every identifier the sensor can report.
+func errorLabels(locale string) map[string]string {
+	out := make(map[string]string, len(errorIDs)+1)
+	for code, id := range errorIDs {
+		if t, ok := errorText[code]; ok {
+			out[id] = pick(locale, t[0], t[1])
+		}
+	}
+	out[errorUnknown] = pick(locale, "Unbekannter Fehler", "Unknown error")
 	return out
+}
+
+// ignoredWarnings are the warnings a model does not report as an error
+// (Tasshack: capability.ignored_warnings, from its model table). For the
+// r2469x "wet mop pad" (112): Home Assistant shows "no error" for it while the
+// device reports 112.
+var ignoredWarnings = map[string][]int{"dreame.vacuum.r2469x": {112}}
+
+// effectiveError is the error code Tasshack shows for the device's fault list
+// (4/18, in v) and error property (raw).
+func effectiveError(v values, raw int, ignored []int) int {
+	isIgnored := func(c int) bool {
+		for _, i := range ignored {
+			if i == c {
+				return true
+			}
+		}
+		return false
+	}
+	ch, _ := codeOf(v, propRef{3, 2})
+	charging := ch == 1 || ch == 3
+	selfWash := v[propRef{4, 25}].ok()
+	hidden := func(c int) bool { // "no error" even if reported
+		return c == 84 || c == 122 || (c == 20 && charging) || (c == 68 && selfWash)
+	}
+	if s, ok := v[propRef{4, 18}].value.(string); ok && v[propRef{4, 18}].code == 0 {
+		for _, f := range strings.Split(s, ",") {
+			c, err := strconv.Atoi(strings.TrimSpace(f))
+			if _, known := errorIDs[c]; err != nil || !known || c == 0 || isIgnored(c) || hidden(c) {
+				continue
+			}
+			return c
+		}
+	}
+	if isIgnored(raw) || hidden(raw) {
+		return 0
+	}
+	return raw
 }
 
 // Option identifiers of the suction levels and the water volume.

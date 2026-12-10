@@ -232,7 +232,19 @@ class DreamePage extends HTMLElement {
         button(tr('dreame.ui.remove_yes'), () => this.remove(v), 'danger'),
         button(tr('dreame.ui.remove_no'), () => { this.confirmDID = null; this.render(); })];
     }
-    return [button(tr('dreame.ui.remove'), () => { this.confirmDID = v.did; this.render(); })];
+    return [button(tr('dreame.ui.redetect'), () => this.redetect(v)),
+      button(tr('dreame.ui.remove'), () => { this.confirmDID = v.did; this.render(); })];
+  }
+
+  async redetect(v) {
+    this.message = null;
+    try {
+      await call('redetect', { did: v.did });
+      this.message = { kind: 'ok', text: tr('dreame.ui.redetected', { name: v.name }) };
+    } catch (e) {
+      this.message = { kind: 'error', text: errorText(e) };
+    }
+    await this.refresh(true);
   }
 
   async remove(v) {

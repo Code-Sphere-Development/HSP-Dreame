@@ -51,6 +51,8 @@ func (h *handler) Action(ctx context.Context, action string, payload json.RawMes
 		return json.Marshal(h.list())
 	case "remove":
 		return h.actionRemove(payload)
+	case "redetect":
+		return h.actionRedetect(payload)
 	case "discover":
 		return h.actionDiscover(ctx)
 	case "add":
@@ -506,4 +508,22 @@ func (h *handler) actionAddCloud(ctx context.Context, payload json.RawMessage) (
 		return nil, err
 	}
 	return entryResult(e)
+}
+
+// actionRedetect makes one vacuum connect again and detect its functions from
+// scratch (what an earlier detection found is dropped).
+func (h *handler) actionRedetect(payload json.RawMessage) (json.RawMessage, error) {
+	var p struct {
+		DID string `json:"did"`
+	}
+	if json.Unmarshal(payload, &p) != nil || p.DID == "" {
+		return nil, pluginsdk.Errorf("invalid_args", "did is required")
+	}
+	for _, r := range h.runners() {
+		if r.deviceID() == p.DID {
+			r.redetect()
+			return json.RawMessage(`{}`), nil
+		}
+	}
+	return nil, pluginsdk.Errorf("not_found", "no such vacuum")
 }

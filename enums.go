@@ -277,11 +277,16 @@ var enumCleanGenius = enumDef{
 	{0, "off", "Aus", "Off"}, {1, "routine_cleaning", "Routinereinigung", "Routine cleaning"}, {2, "deep_cleaning", "Tiefenreinigung", "Deep cleaning"},
 }
 
-// Auto-empty mode (15/1, DreameVacuumAutoEmptyMode; the intelligent variant
-// of newer models is not covered, see the README).
+// Auto-empty mode (15/1). Tasshack has two lists, chosen by a model
+// capability: DreameVacuumAutoEmptyMode (0 off, 1 standard, 2 high, 3 low) and
+// ...ModeV2 (0 off, 1 standard, 2 intelligent, 3 low, 4 custom, 5 high). 0, 1
+// and 3 mean the same in both; the select offers only these (see catalog.go),
+// the others are only shown.
 var enumAutoEmptyMode = enumDef{
 	{0, "off", "Aus", "Off"}, {1, "standard", "Standard", "Standard"},
-	{2, "high_frequency", "Hohe Häufigkeit", "High frequency"}, {3, "low_frequency", "Niedrige Häufigkeit", "Low frequency"},
+	{2, "high_frequency_or_intelligent", "Hohe Häufigkeit oder intelligent", "High frequency or intelligent"},
+	{3, "low_frequency", "Niedrige Häufigkeit", "Low frequency"},
+	{4, "custom_frequency", "Eigene Häufigkeit", "Custom frequency"}, {5, "high_frequency", "Hohe Häufigkeit", "High frequency"},
 }
 
 // Drying time (4/40): hours as "<n>h".

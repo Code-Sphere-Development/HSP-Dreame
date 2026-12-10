@@ -40,9 +40,9 @@ var probeCandidates = func() []propRef {
 	for p := 1; p <= 7; p++ { // 4/1 status .. 4/7 task status
 		add(propRef{4, p})
 	}
-	add(propRef{4, 11}, propRef{4, 12}, propRef{4, 20}, propRef{4, 21}, propRef{4, 23}, propRef{4, 25}, propRef{4, 26},
-		propRef{4, 27}, propRef{4, 34}, propRef{4, 36}, propRef{4, 40}, propRef{4, 41}, propRef{4, 46}, propRef{4, 50},
-		propRef{4, 51}, propRef{4, 58}, propRef{4, 60}, propRef{4, 64})
+	add(propRef{4, 11}, propRef{4, 12}, propRef{4, 18}, propRef{4, 20}, propRef{4, 21}, propRef{4, 23}, propRef{4, 25},
+		propRef{4, 26}, propRef{4, 27}, propRef{4, 33}, propRef{4, 34}, propRef{4, 36}, propRef{4, 40}, propRef{4, 41},
+		propRef{4, 45}, propRef{4, 46}, propRef{4, 50}, propRef{4, 51}, propRef{4, 58}, propRef{4, 60}, propRef{4, 64})
 	add(propRef{5, 1}, propRef{5, 2}, propRef{5, 3}, propRef{5, 4}, propRef{7, 1})
 	add(propRef{9, 1}, propRef{9, 2}, propRef{10, 1}, propRef{10, 2}, propRef{11, 1}, propRef{11, 2})
 	add(propRef{12, 2}, propRef{12, 3}, propRef{12, 4}, propRef{13, 1})
@@ -134,18 +134,32 @@ func parseSettings(s string) map[string]float64 {
 	return out
 }
 
-// runProbe asks the device for every candidate. It returns nil without an error
-// if the answer is not conclusive (the state property 2/1 is missing: the
-// device did not really answer); an error if a request failed.
-func runProbe(ctx context.Context, cli rpc, model, fw string) (*probeResult, error) {
+// absentCodes are the answers that say "this device has no such property":
+// -4001 (the property does not exist) and -4003 (it cannot be read), as the
+// devices answer for properties of other models. Every other code (a timeout,
+// -704042 "device offline" for a base station that is not docked, a busy
+// device) tells nothing about whether the property exists.
+func absentCode(code int) bool { return code == -4001 || code == -4003 }
+
+// runProbe asks the device for every candidate. conclusive is false if some
+// property got no clear answer (then it is neither taken nor denied). The
+// result is nil if the state property 2/1 did not answer with a value (the
+// device did not really answer); an error if a request failed as a whole.
+func runProbe(ctx context.Context, cli rpc, model, fw string) (res *probeResult, conclusive bool, err error) {
 	vals, err := getProperties(ctx, cli, probeCandidates)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var present []propRef
+	conclusive = true
 	for _, r := range probeCandidates {
-		if v, ok := vals[r]; ok && v.ok() {
+		v, ok := vals[r]
+		switch {
+		case ok && v.ok():
 			present = append(present, r)
+		case ok && (v.code == 0 || absentCode(v.code)): // no value, or denied: not there
+		default:
+			conclusive = false
 		}
 	}
 	var auto []string
@@ -156,11 +170,50 @@ func runProbe(ctx context.Context, cli rpc, model, fw string) (*probeResult, err
 			}
 		}
 	}
-	res := newProbeResult(model, fw, present, auto)
+	res = newProbeResult(model, fw, present, auto)
 	if !res.has(propRef{2, 1}) {
-		return nil, nil
+		return nil, false, nil
 	}
-	return res, nil
+	return res, conclusive, nil
+}
+
+// mergeProbe unites an earlier detection with a new one: what was found once is
+// never removed by a later, partial answer.
+func mergeProbe(prev, cur *probeResult) *probeResult {
+	if prev == nil {
+		return cur
+	}
+	set := map[string]bool{}
+	auto := map[string]bool{}
+	for _, l := range [][]string{prev.Props, cur.Props} {
+		for _, s := range l {
+			set[s] = true
+		}
+	}
+	for _, l := range [][]string{prev.Auto, cur.Auto} {
+		for _, s := range l {
+			auto[s] = true
+		}
+	}
+	out := &probeResult{Model: cur.Model, FW: cur.FW, At: cur.At}
+	for s := range set {
+		out.Props = append(out.Props, s)
+	}
+	for s := range auto {
+		out.Auto = append(out.Auto, s)
+	}
+	sort.Strings(out.Props)
+	sort.Strings(out.Auto)
+	out.index()
+	return out
+}
+
+// sameProbe says whether two detections found the same.
+func sameProbe(a, b *probeResult) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return strings.Join(a.Props, ",") == strings.Join(b.Props, ",") && strings.Join(a.Auto, ",") == strings.Join(b.Auto, ",")
 }
 
 // probeMaxAge: a stored detection older than this is repeated (a firmware

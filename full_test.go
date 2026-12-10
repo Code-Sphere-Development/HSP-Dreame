@@ -305,12 +305,16 @@ func TestR2469xStatesFollowTheDevice(t *testing.T) {
 		"cleaning_route":           {"option": "standard"},
 		"cleangenius":              {"option": "deep_cleaning"},
 		"auto_empty_mode":          {"option": "standard"},
-		"cleaning_mode":            {"option": "sweeping_and_mopping"},
-		"mop_pad_humidity":         {"option": "moist"},
 		"self_clean_area":          {"value": 20.0},
-		"wetness_level":            {"value": 16.0},
-		"suction":                  {"option": "standard"},
-		"error":                    {"value": "Kein Fehler", "code": 0.0},
+		"error":                    {"value": "no_error", "code": 0.0, "raw_code": 0.0},
+	}
+	// CleanGenius is on (deep cleaning): Tasshack locks these, and Home Assistant
+	// shows them as unavailable for this device, too.
+	for _, k := range []string{"suction", "cleaning_mode", "mop_pad_humidity", "wetness_level"} {
+		if st := v.state(k); st.avail != pluginsdk.Unavailable {
+			t.Errorf("%s should be locked by CleanGenius: %+v", k, st)
+		}
+		delete(want, k)
 	}
 	for k, w := range want {
 		st := v.state(k)
@@ -406,21 +410,569 @@ func TestSpecialTypesAndDiagnostics(t *testing.T) {
 
 // ------------------------------------------------------------------ errors as text
 
-func TestErrorIsPlainText(t *testing.T) {
-	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
-	for locale, cases := range map[string]map[float64]string{
-		"de": {0: "Kein Fehler", 112: "Wischpad zu nass", 9999: "Fehler 9999", 1000: "Rückkehr zur Station fehlgeschlagen"},
-		"en": {0: "No error", 112: "Mop pad too wet", 9999: "Error 9999"},
+func TestErrorIsAStableIdentifierWithLabels(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.zz9999", r2469xProps()) // a model without ignored warnings
+	for locale, texts := range map[string]map[string]string{
+		"de": {"no_error": "Kein Fehler", "wet_mop_pad": "Wischpad zu nass", "unknown": "Unbekannter Fehler",
+			"return_to_charge_failed": "Rückkehr zur Station fehlgeschlagen"},
+		"en": {"no_error": "No error", "wet_mop_pad": "Mop pad too wet", "unknown": "Unknown error"},
 	} {
 		v := newVacRig(t, f, locale)
-		for code, text := range cases {
+		for code, id := range map[float64]string{0: "no_error", 112: "wet_mop_pad", 9999: "unknown", 1000: "return_to_charge_failed"} {
 			f.set(propRef{2, 2}, code)
 			v.round()
 			st := v.state("error")
-			if st.reported["value"] != text || st.reported["code"] != code {
-				t.Errorf("%s %v: %+v, want %q", locale, code, st, text)
+			if st.reported["value"] != id || st.reported["code"] != code {
+				t.Errorf("%s %v: %+v, want %q", locale, code, st, id)
+			}
+			labels := capByKey(t, v.out.device(), "error").Attributes["value_labels"].(map[string]string)
+			if want, ok := texts[id]; ok && labels[id] != want {
+				t.Errorf("%s %s: label %q, want %q", locale, id, labels[id], want)
 			}
 		}
+	}
+}
+
+// Every value the sensor can report has a label, and every label is a value it can report.
+func TestErrorLabelsAreTheReportableValues(t *testing.T) {
+	for _, loc := range []string{"de", "en"} {
+		labels := errorLabels(loc)
+		want := map[string]bool{errorUnknown: true}
+		for _, id := range errorIDs {
+			want[id] = true
+		}
+		for id := range want {
+			if labels[id] == "" {
+				t.Errorf("%s: no label for %q", loc, id)
+			}
+		}
+		for id := range labels {
+			if !want[id] {
+				t.Errorf("%s: label %q is never reported", loc, id)
+			}
+		}
+	}
+}
+
+func TestErrorNormalisationLikeTasshack(t *testing.T) {
+	props := r2469xProps()
+	f := newFakeLink("dreame.vacuum.r2469x", props)
+	v := newVacRig(t, f, "de")
+	// Collin's device: 112 (wet mop pad) is an ignored warning of the model, HA shows no error.
+	f.set(propRef{2, 2}, 112.0)
+	v.round()
+	if st := v.state("error"); st.reported["value"] != "no_error" || st.reported["raw_code"] != 112.0 {
+		t.Errorf("112: %+v", st)
+	}
+	// "Unknown warning" and "remove mop" on a self-wash base are no error; "battery low" is none while charging.
+	for _, c := range []float64{84, 122, 68, 20} {
+		f.set(propRef{2, 2}, c)
+		v.round()
+		if st := v.state("error"); st.reported["value"] != "no_error" {
+			t.Errorf("%v: %+v", c, st)
+		}
+	}
+	// ... but "battery low" is one when the robot is not charging.
+	f.set(propRef{3, 2}, 2.0)
+	v.round()
+	if st := v.state("error"); st.reported["value"] != "battery_low" {
+		t.Errorf("battery low: %+v", st)
+	}
+	// The fault list 4/18 comes first (and its ignored entries are skipped).
+	f.set(propRef{2, 2}, 0.0)
+	f.set(propRef{4, 18}, "112,12,13")
+	// 4/18 is known to the device only after a detection that saw it.
+	f2 := newFakeLink("dreame.vacuum.r2469x", func() map[propRef]any { p := r2469xProps(); p[propRef{4, 18}] = "112,12,13"; return p }())
+	v2 := newVacRig(t, f2, "de")
+	v2.round()
+	if st := v2.state("error"); st.reported["value"] != "brush" || st.reported["code"] != 12.0 {
+		t.Errorf("faults: %+v", st)
+	}
+}
+
+func TestCleanGeniusLocksTheSettingsAndTheyOpenAgain(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	f.set(propRef{4, 50}, strings.Replace(vacSettings, `"SmartHost","v":2`, `"SmartHost","v":0`, 1))
+	v.r.slowEvery = time.Nanosecond
+	time.Sleep(time.Millisecond)
+	v.round()
+	for k, want := range map[string]string{"suction": "standard", "cleaning_mode": "sweeping_and_mopping", "mop_pad_humidity": "moist"} {
+		st := v.state(k)
+		if st.avail != pluginsdk.Available || st.reported["option"] != want {
+			t.Errorf("%s: %+v", k, st)
+		}
+	}
+	if st := v.state("wetness_level"); st.avail != pluginsdk.Available {
+		t.Errorf("wetness %+v", st)
+	}
+	// Mopping locks the suction level; mapping locks it too.
+	f.set(propRef{4, 23}, float64(combineGroup(1, 20, 2)))
+	v.round()
+	if st := v.state("suction"); st.avail != pluginsdk.Unavailable {
+		t.Errorf("suction while mopping %+v", st)
+	}
+	if st := v.state("cleaning_mode"); st.reported["option"] != "mopping" {
+		t.Errorf("mode %+v", st)
+	}
+	// The mop pad settings are locked without a mop.
+	f.set(propRef{4, 23}, float64(combineGroup(0, 20, 2)))
+	f.set(propRef{4, 6}, 0.0)
+	v.round()
+	if st := v.state("mop_pad_humidity"); st.avail != pluginsdk.Unavailable {
+		t.Errorf("humidity without a mop %+v", st)
+	}
+	// Drying progress only while drying; mop wash level only with self-clean on.
+	if st := v.state("mop_wash_level"); st.avail != pluginsdk.Available {
+		t.Errorf("wash level %+v", st)
+	}
+	f.set(propRef{4, 34}, 0.0)
+	v.r.slowEvery = time.Nanosecond
+	time.Sleep(time.Millisecond)
+	v.round()
+	if st := v.state("mop_wash_level"); st.avail != pluginsdk.Unavailable {
+		t.Errorf("wash level without self-clean %+v", st)
+	}
+}
+
+// ------------------------------------------------------------------ detection robustness
+
+// errFake answers some properties with another code than 0 / -4001.
+type errFake struct {
+	*fakeLink
+	codes map[propRef]int
+}
+
+func (e *errFake) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	raw, err := e.fakeLink.Call(ctx, method, params)
+	if err != nil || method != "get_properties" {
+		return raw, err
+	}
+	var res []map[string]any
+	_ = json.Unmarshal(raw, &res)
+	for _, r := range res {
+		ref := propRef{int(r["siid"].(float64)), int(r["piid"].(float64))}
+		if c, ok := e.codes[ref]; ok {
+			r["code"] = c
+			delete(r, "value")
+		}
+	}
+	return json.Marshal(res)
+}
+
+func (e *errFake) set(ref propRef, c int) {
+	e.fakeLink.mu.Lock()
+	e.codes[ref] = c
+	e.fakeLink.mu.Unlock()
+}
+
+func newErrRig(t *testing.T, codes map[propRef]int, dir string) (*vacRig, *errFake) {
+	t.Helper()
+	inner := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	ef := &errFake{fakeLink: inner, codes: codes}
+	out := newFakeSink()
+	r := newRunner(config{Name: "Saugroboter"}, 0, "de", out, func(string) link { return linkOf{ef, inner} }, "")
+	r.probes = &probeStore{dir: dir}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return &vacRig{t: t, f: inner, out: out, r: r, ctx: ctx, data: dir}, ef
+}
+
+type linkOf struct {
+	rpc
+	l *fakeLink
+}
+
+func (l linkOf) identify(ctx context.Context) (deviceInfo, string, error) { return l.l.identify(ctx) }
+
+func TestStationOfflineDoesNotRemoveFunctions(t *testing.T) {
+	// The base station is not docked: siid 27 answers -704042 (offline), a block
+	// times out with another code. That says nothing about what the device has.
+	codes := map[propRef]int{{27, 1}: -704042, {27, 2}: -704042, {27, 3}: -704042, {27, 4}: -704042, {27, 5}: -704042, {9, 2}: -9999}
+	v, ef := newErrRig(t, codes, t.TempDir())
+	v.round()
+	pr := v.r.pr
+	if pr == nil {
+		t.Fatal("no detection")
+	}
+	if _, err := os.Stat(filepath.Join(v.data, probeFile)); err == nil {
+		t.Error("an inconclusive detection was stored")
+	}
+	v.round()
+	// Later the station answers: the detection is repeated and finds them.
+	for r := range codes {
+		delete(ef.codes, r)
+	}
+	v.r.mu.Lock()
+	v.r.probeAt = time.Time{}
+	v.r.mu.Unlock()
+	v.round()
+	v.round()
+	hasAll(t, v.keys(), "clean_water_tank", "dust_bag", "main_brush_life", "reset_main_brush")
+	if st := v.state("clean_water_tank"); st.avail != pluginsdk.Available {
+		t.Errorf("tank after the station came back: %+v", st)
+	}
+	if _, err := os.Stat(filepath.Join(v.data, probeFile)); err != nil {
+		t.Error("the conclusive detection was not stored")
+	}
+}
+
+func TestEarlierFindingsAreNeverRemoved(t *testing.T) {
+	dir := t.TempDir()
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.r.probes = &probeStore{dir: dir}
+	v.round()
+	// A new firmware: the detection runs again and gets only a partial, but clear, answer ...
+	f2 := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	f2.fw = "4.3.9_9000"
+	f2.mu.Lock()
+	delete(f2.props, propRef{27, 3})
+	f2.mu.Unlock()
+	out := newFakeSink()
+	r2 := newRunner(config{Name: "Saugroboter"}, 0, "de", out, func(string) link { return f2 }, "")
+	r2.probes = &probeStore{dir: dir}
+	r2.round(v.ctx)
+	// ... the dust bag found before stays.
+	hasAll(t, capKeys(out.device()), "dust_bag")
+	if p := r2.probes.load(vacExt, "dreame.vacuum.r2469x", "4.3.9_9000"); p == nil || !p.has(propRef{27, 3}) {
+		t.Error("the stored detection lost a property")
+	}
+}
+
+func TestMergeProbe(t *testing.T) {
+	a := newProbeResult("m", "1", []propRef{{2, 1}, {27, 3}}, []string{"LessColl"})
+	b := newProbeResult("m", "2", []propRef{{2, 1}, {4, 4}}, []string{"AutoDry"})
+	m := mergeProbe(a, b)
+	if !m.has(propRef{27, 3}) || !m.has(propRef{4, 4}) || !m.hasAuto("LessColl") || !m.hasAuto("AutoDry") || m.FW != "2" {
+		t.Errorf("%+v", m)
+	}
+	if mergeProbe(nil, b) != b {
+		t.Error("no previous result")
+	}
+}
+
+func TestTableFunctionsAreNeverRemovedByTheDetection(t *testing.T) {
+	// p2029 has brushes and totals in the table; the device (here) denies them clearly.
+	props := map[propRef]any{{2, 1}: 6.0, {2, 2}: 0.0, {3, 1}: 80.0, {3, 2}: 1.0, {4, 2}: 1.0, {4, 3}: 2.0, {4, 4}: 1.0}
+	v := newVacRig(t, newFakeLink("dreame.vacuum.p2029", props), "de")
+	v.round()
+	hasAll(t, v.keys(), "main_brush_life", "total_area", "dnd", "water_volume")
+	if st := v.state("main_brush_life"); st.avail != pluginsdk.Unavailable {
+		t.Errorf("%+v", st)
+	}
+}
+
+// A failing detection does not keep the vacuum from being reported.
+func TestFailingDetectionStillAnnouncesTheDevice(t *testing.T) {
+	inner := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	fl := &flakyProbe{fakeLink: inner, failures: 1}
+	out := newFakeSink()
+	r := newRunner(config{Name: "Saugroboter"}, 0, "de", out, func(string) link { return linkOf2{fl, inner} }, "")
+	r.probes = &probeStore{dir: t.TempDir()}
+	ctx := context.Background()
+	r.round(ctx)
+	hasAll(t, capKeys(out.device()), "vacuum", "main_brush_life", "total_area") // from the model table
+	for _, k := range capKeys(out.device()) {
+		if k == "status" {
+			t.Error("a catalog capability without a detection")
+		}
+	}
+	if st := out.state(capID(vacExt, "battery")); st.avail != pluginsdk.Available {
+		t.Errorf("battery %+v", st)
+	}
+	r.mu.Lock()
+	r.probeAt = time.Time{}
+	r.mu.Unlock()
+	r.round(ctx)
+	hasAll(t, capKeys(out.device()), "status", "cleaning_mode")
+}
+
+type flakyProbe struct {
+	*fakeLink
+	failures int
+}
+
+func (f *flakyProbe) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	f.fakeLink.mu.Lock()
+	fail := f.failures > 0 && method == "get_properties"
+	if fail {
+		f.failures--
+		f.fakeLink.mu.Unlock()
+		return nil, errTimeout
+	}
+	f.fakeLink.mu.Unlock()
+	return f.fakeLink.Call(ctx, method, params)
+}
+
+type linkOf2 struct {
+	rpc
+	l *fakeLink
+}
+
+func (l linkOf2) identify(ctx context.Context) (deviceInfo, string, error) { return l.l.identify(ctx) }
+
+func TestOfflineDeviceIsReportedUnavailable(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	if st := v.state("battery"); st.avail != pluginsdk.Available {
+		t.Fatal("not available at first")
+	}
+	// The device stops answering get_properties.
+	off := &offlineLink{fakeLink: f}
+	v.r.mu.Lock()
+	v.r.cli = off
+	v.r.mu.Unlock()
+	off.down = true
+	v.round()
+	v.round()
+	for _, k := range []string{"battery", "status", "main_brush_life"} {
+		if st := v.state(k); st.avail != pluginsdk.Unavailable {
+			t.Errorf("%s keeps an old value: %+v", k, st)
+		}
+	}
+}
+
+type offlineLink struct {
+	*fakeLink
+	down bool
+}
+
+func (o *offlineLink) Call(ctx context.Context, m string, p any) (json.RawMessage, error) {
+	if o.down {
+		return nil, errTimeout
+	}
+	return o.fakeLink.Call(ctx, m, p)
+}
+
+func TestRedetectAction(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	before := f.probeCalls()
+	v.r.redetect()
+	v.round()
+	if f.probeCalls() < before+2 { // detection and poll
+		t.Errorf("the detection was not repeated (%d -> %d)", before, f.probeCalls())
+	}
+	hasAll(t, v.keys(), "status")
+}
+
+// ------------------------------------------------------------------ review follow-ups
+
+func TestCarpetCleaningOptionsAndIgnoreStayOff(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	opts := capByKey(t, v.out.device(), "carpet_cleaning").Attributes["options"].([]string)
+	if strings.Join(opts, ",") != "avoidance,adaptation" {
+		t.Errorf("options %v", opts)
+	}
+	for _, bad := range []string{"ignore", "cross", "vacuum_and_mop"} {
+		if err := v.cmd("carpet_cleaning", "select_option", map[string]any{"option": bad}); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+	// Recognition (4/33) is switched on first if it is off.
+	props := r2469xProps()
+	props[propRef{4, 33}] = 0.0
+	f2 := newFakeLink("dreame.vacuum.r2469x", props)
+	v2 := newVacRig(t, f2, "de")
+	v2.round()
+	if err := v2.cmd("carpet_cleaning", "select_option", map[string]any{"option": "avoidance"}); err != nil {
+		t.Fatal(err)
+	}
+	f2.mu.Lock()
+	defer f2.mu.Unlock()
+	if len(f2.sets) < 2 || f2.sets[len(f2.sets)-2] != (setRec{propRef{4, 33}, 1.0}) && toFloat(f2.sets[len(f2.sets)-2].value) != 1 {
+		t.Errorf("sets %+v", f2.sets)
+	}
+	if last := f2.sets[len(f2.sets)-1]; last.ref != (propRef{4, 36}) || toFloat(last.value) != 1 {
+		t.Errorf("last %+v", last)
+	}
+}
+
+func TestAutoEmptyAndDryingOptions(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	d := v.out.device()
+	if o := strings.Join(capByKey(t, d, "drying_time").Attributes["options"].([]string), ","); o != "2h,3h,4h" {
+		t.Errorf("drying %s", o)
+	}
+	if o := strings.Join(capByKey(t, d, "auto_empty_mode").Attributes["options"].([]string), ","); o != "off,standard,low_frequency" {
+		t.Errorf("auto empty %s", o)
+	}
+	if err := v.cmd("drying_time", "select_option", map[string]any{"option": "5h"}); err == nil {
+		t.Error("5h accepted")
+	}
+	if err := v.cmd("auto_empty_mode", "select_option", map[string]any{"option": "high_frequency"}); err == nil {
+		t.Error("an ambiguous option accepted")
+	}
+	f.set(propRef{15, 1}, 5.0) // V2: high frequency is shown, not offered
+	v.r.slowEvery = time.Nanosecond
+	time.Sleep(time.Millisecond)
+	v.round()
+	if st := v.state("auto_empty_mode"); st.reported["option"] != "high_frequency" {
+		t.Errorf("%+v", st)
+	}
+}
+
+func TestSelfCleanLimitsFollowTheWetnessLevel(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	if err := v.cmd("self_clean_area", "set_value", map[string]any{"value": 35.0}); err != nil {
+		t.Fatal(err)
+	}
+	f.set(propRef{28, 1}, 30.0) // a wet pad: at most 20 m²
+	v.r.slowEvery = time.Nanosecond
+	time.Sleep(time.Millisecond)
+	v.round()
+	if err := v.cmd("self_clean_area", "set_value", map[string]any{"value": 25.0}); err == nil {
+		t.Error("25 m² accepted at a high wetness level")
+	}
+	if st := v.state("self_clean_area"); st.reported["value"] != 20.0 {
+		t.Errorf("the shown value is not clamped: %+v", st)
+	}
+}
+
+func TestOffPeakWithoutConfigurationIsUnavailable(t *testing.T) {
+	props := r2469xProps()
+	props[propRef{3, 3}] = ""
+	v := newVacRig(t, newFakeLink("dreame.vacuum.r2469x", props), "de")
+	v.round()
+	for _, k := range []string{"off_peak_charging", "off_peak_charging_start", "off_peak_charging_end"} {
+		if st := v.state(k); st.avail != pluginsdk.Unavailable {
+			t.Errorf("%s %+v", k, st)
+		}
+	}
+}
+
+func TestResumeCleaningWritesTwoWithAutoCharging(t *testing.T) {
+	props := r2469xProps()
+	props[propRef{4, 50}] = strings.Replace(vacSettings, "]", `,{"k":"SmartCharge","v":1}]`, 1)
+	f := newFakeLink("dreame.vacuum.r2469x", props)
+	v := newVacRig(t, f, "de")
+	v.round()
+	if err := v.cmd("resume_cleaning", "turn_on", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.lastSet(); got.ref != (propRef{4, 11}) || toFloat(got.value) != 2 {
+		t.Errorf("wrote %+v", got)
+	}
+}
+
+func TestWashAndDryButtonsCheckTheirPreconditions(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	f.set(propRef{2, 1}, 1.0) // sweeping
+	v.round()
+	for _, k := range []string{"toggle_washing", "toggle_drying"} {
+		err := v.cmd(k, "press", nil)
+		if err == nil || !strings.Contains(err.Error(), "cannot be started") {
+			t.Errorf("%s while sweeping: %v", k, err)
+		}
+	}
+	f.set(propRef{2, 1}, 13.0)
+	f.set(propRef{4, 25}, 5.0) // adding clean water: that is washing, pause it
+	v.round()
+	if err := v.cmd("toggle_washing", "press", nil); err != nil {
+		t.Fatal(err)
+	}
+	if in, _ := json.Marshal(f.lastAction().in); string(in) != `[{"piid":10,"value":"1,0"}]` {
+		t.Errorf("%s", in)
+	}
+}
+
+func TestDiagnosticAndReportOnChange(t *testing.T) {
+	v := newVacRig(t, newFakeLink("dreame.vacuum.r2469x", r2469xProps()), "de")
+	v.round()
+	d := v.out.device()
+	for _, k := range []string{"start_mapping", "base_station_self_repair", "base_station_cleaning", "start_draining"} {
+		if !capByKey(t, d, k).Diagnostic {
+			t.Errorf("%s should be created disabled (diagnostic)", k)
+		}
+	}
+	if capByKey(t, d, "toggle_washing").Diagnostic {
+		t.Error("toggle_washing is an everyday button")
+	}
+	for _, k := range []string{"clean_water_tank", "dirty_water_tank", "dust_bag", "detergent_status", "total_area", "main_brush_life",
+		"main_brush_hours", "firmware", "filter_life"} {
+		if capByKey(t, d, k).Attributes["report_on_change"] != true {
+			t.Errorf("%s lacks report_on_change", k)
+		}
+	}
+	for _, k := range []string{"state", "battery", "status", "charging_status"} {
+		if capByKey(t, d, k).Attributes["report_on_change"] == true {
+			t.Errorf("%s changes often", k)
+		}
+	}
+}
+
+func TestClearWarningNotOfferedWithoutItsCodeTable(t *testing.T) {
+	props := map[propRef]any{{2, 1}: 6.0, {2, 2}: 0.0, {3, 1}: 80.0, {3, 2}: 1.0, {4, 4}: 1.0}
+	v := newVacRig(t, newFakeLink("dreame.vacuum.zz9999", props), "de")
+	v.round()
+	for _, k := range v.keys() {
+		if k == "clear_warning" {
+			t.Error("clear_warning offered on a model without a base")
+		}
+	}
+}
+
+func TestCommandsReadOnlyWhatTheyTouched(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	v.round()
+	f.mu.Lock()
+	f.gets = nil
+	f.mu.Unlock()
+	_ = v.cmd("child_lock", "turn_on", nil)
+	v.round()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	got := map[propRef]bool{}
+	for _, g := range f.gets {
+		for _, r := range g {
+			got[r] = true
+		}
+	}
+	if !got[propRef{4, 27}] {
+		t.Error("the touched property was not read")
+	}
+	for _, r := range []propRef{{9, 2}, {12, 3}, {4, 50}, {5, 4}} {
+		if got[r] {
+			t.Errorf("%v read after an unrelated command", r)
+		}
+	}
+}
+
+func TestLiftingNeedsAnAutoEmptyBaseThatIsNotNever(t *testing.T) {
+	v := values{{4, 25}: {value: 0.0}, {15, 3}: {value: 1.0}}
+	if !liftingOf(v) {
+		t.Error("self-wash with an auto-empty base lifts")
+	}
+	v[propRef{15, 3}] = propValue{value: 3.0}
+	if liftingOf(v) {
+		t.Error("dust collection 'never' is no auto-empty base")
+	}
+	// Without lifting: bit 0 is the mode; 0 is "sweeping and mopping".
+	v = values{{4, 25}: {value: 0.0}, {15, 3}: {value: 3.0}, {4, 6}: {value: 1.0}, vPackMode: {value: 0.0}}
+	if m, _ := cleaningModeOf(v); m != 2 {
+		t.Errorf("mode %d", m)
+	}
+	v[vPackMode] = propValue{value: 1.0}
+	if m, _ := cleaningModeOf(v); m != 1 {
+		t.Errorf("mode %d", m)
+	}
+	v[propRef{4, 6}] = propValue{value: 0.0} // no mop: sweeping
+	if m, _ := cleaningModeOf(v); m != 0 {
+		t.Errorf("mode %d", m)
 	}
 }
 
@@ -527,6 +1079,7 @@ func TestSelfCleanAreaAndHumidityKeepTheOtherParts(t *testing.T) {
 func TestHumidityWithoutAWetnessLevelIsThePackedWater(t *testing.T) {
 	props := r2469xProps()
 	delete(props, propRef{28, 1})
+	props[propRef{4, 50}] = strings.Replace(vacSettings, `"SmartHost","v":2`, `"SmartHost","v":0`, 1)
 	f := newFakeLink("dreame.vacuum.r2469x", props)
 	v := newVacRig(t, f, "de")
 	v.round()
@@ -628,7 +1181,7 @@ func TestPlainSelectsWriteTheirNumbers(t *testing.T) {
 	}{
 		"drying_time":     {"4h", propRef{4, 40}, 4},
 		"mop_wash_level":  {"deep", propRef{4, 46}, 2},
-		"carpet_cleaning": {"vacuum_and_mop", propRef{4, 36}, 5},
+		"carpet_cleaning": {"avoidance", propRef{4, 36}, 1},
 		"auto_empty_mode": {"low_frequency", propRef{15, 1}, 3},
 	} {
 		if err := v.cmd(key, "select_option", map[string]any{"option": c.opt}); err != nil {

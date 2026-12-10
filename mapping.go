@@ -259,7 +259,9 @@ func (p profile) specs(locale string, info deviceInfo) []capSpec {
 func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []capSpec {
 	p = p.detected(pr)
 	r := p.refs()
-	r.restrict(pr)
+	if !p.known { // what the model table has is never removed by the detection
+		r.restrict(pr)
+	}
 	var out []capSpec
 	add := func(s capSpec) { out = append(out, s) }
 
@@ -289,15 +291,27 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 		})
 	}
 	add(textSensor("state", false, stateLabels(locale), stateValue))
-	// The error as text (Tasshack's error table; code 0 is "no error", a code
-	// the table lacks is "Error <n>"); the number stays in the state as "code".
-	add(textSensor("error", false, errorLabels(locale), func(v values) (map[string]any, bool) {
-		c, ok := codeOf(v, r.errCode)
+	// The error: a stable identifier (Tasshack's error names, "no_error" for 0)
+	// with the text in value_labels; the number stays in the state as "code".
+	// The normalisation is Tasshack's (device.py: error, _faults_changed): the
+	// fault list 4/18 comes first; ignored warnings, "unknown error/warning",
+	// "battery low" while charging and "remove mop" on a base with self-wash are
+	// no error.
+	ignored := ignoredWarnings[p.model]
+	errNeed := []propRef{r.errCode, {3, 2}, {4, 25}}
+	if pr.has(propRef{4, 18}) {
+		errNeed = append(errNeed, propRef{4, 18})
+	}
+	errSpec := textSensor("error", false, errorLabels(locale), func(v values) (map[string]any, bool) {
+		raw, ok := codeOf(v, r.errCode)
 		if !ok {
 			return nil, false
 		}
-		return map[string]any{"value": errorName(locale, c), "code": c}, true
-	}))
+		code := effectiveError(v, raw, ignored)
+		return map[string]any{"value": errorID(code), "code": code, "raw_code": raw}, true
+	})
+	errSpec.need = errNeed
+	add(errSpec)
 	add(numSensor("battery", "%", "battery", false, false, r.battery))
 	add(capSpec{
 		cap: pluginsdk.Capability{Key: "charging", Type: pluginsdk.TypeBinarySensor},
@@ -359,13 +373,45 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 		add(textSensor("firmware", true, nil, func(values) (map[string]any, bool) { return map[string]any{"value": fw}, true }))
 	}
 	if pr != nil {
+		for i := range out {
+			if out[i].cap.Key == "suction" { // locked where Tasshack locks it (mopping, mapping, CleanGenius)
+				out[i] = *gate(&out[i], gates["suction"])
+			}
+		}
 		out = mergeCatalog(out, buildCatalog(&buildEnv{pr: pr, locale: locale, lifting: pr.has(propRef{4, 25}) && pr.has(propRef{15, 3}),
 			noPad: p.has(fNoMopPad)}))
 	}
 	for i := range out {
 		out[i].cap.Name = capName(locale, out[i].cap.Key)
+		if out[i].cap.Type == pluginsdk.TypeSensor && reportOnChange[out[i].cap.Key] {
+			if out[i].cap.Attributes == nil {
+				out[i].cap.Attributes = map[string]any{}
+			}
+			out[i].cap.Attributes["report_on_change"] = true
+		}
+		if diagnosticButtons[out[i].cap.Key] {
+			out[i].cap.Diagnostic = true
+		}
 	}
 	return out
+}
+
+// reportOnChange are the sensors whose value changes rarely (the core's
+// "silent value" check, sdk doc.go): wear parts, totals, firmware, the states
+// of the base's tanks and bag.
+var reportOnChange = map[string]bool{
+	"main_brush_life": true, "main_brush_hours": true, "side_brush_life": true, "side_brush_hours": true,
+	"filter_life": true, "filter_hours": true, "sensor_life": true, "sensor_hours": true, "mop_pad_life": true, "mop_pad_hours": true,
+	"total_cleanings": true, "total_area": true, "total_time": true, "firmware": true, "model": true,
+	"clean_water_tank": true, "dirty_water_tank": true, "dust_bag": true, "detergent_status": true, "mop_pad": true,
+	"dust_collection": true, "water_volume_raw": true, "cleaning_mode_raw": true, "task_type": true,
+}
+
+// diagnosticButtons are the buttons that are rarely wanted or that start
+// something heavy: created disabled (the SDK's Diagnostic), like Tasshack's
+// disabled-by-default or configuration entities.
+var diagnosticButtons = map[string]bool{
+	"start_mapping": true, "base_station_self_repair": true, "base_station_cleaning": true, "start_draining": true,
 }
 
 // mergeCatalog adds the catalog's capabilities after the base ones; one with

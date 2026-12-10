@@ -44,9 +44,9 @@ func autoRef(key string) propRef {
 var settingsRef = propRef{4, 50}
 
 // derive computes the virtual properties of vals from the real ones.
-// lifting: the packed cleaning mode uses its low two bits (a base with
-// self-wash and auto-empty; Tasshack: capability.mop_pad_lifting).
-func derive(vals values, lifting bool) {
+// The packed cleaning mode uses its low two bits on a base with self-wash and
+// auto-empty (liftingOf).
+func derive(vals values) {
 	for k := range vals {
 		if k.siid < 0 {
 			delete(vals, k)
@@ -84,9 +84,10 @@ func derive(vals values, lifting bool) {
 		vals[vDndOn] = v
 		vals[vDndStart], vals[vDndEnd] = vals[propRef{5, 2}], vals[propRef{5, 3}]
 	}
-	// Off-peak charging: {"enable":..,"startTime":..,"endTime":..}.
+	// Off-peak charging: {"enable":..,"startTime":..,"endTime":..}. Without
+	// such a configuration (empty value, no times) nothing is derived: the
+	// capabilities are unavailable, no 22:00/08:00 is made up.
 	if v := vals[propRef{3, 3}]; v.ok() {
-		on, start, end := false, "22:00", "08:00"
 		if s, ok := v.value.(string); ok && strings.TrimSpace(s) != "" {
 			var c struct {
 				Enable any    `json:"enable"`
@@ -94,20 +95,20 @@ func derive(vals values, lifting bool) {
 				End    string `json:"endTime"`
 			}
 			if json.Unmarshal([]byte(s), &c) == nil {
-				on, _ = flagOf(propValue{value: c.Enable})
-				if c.Start != "" {
-					start = c.Start
+				on, _ := flagOf(propValue{value: c.Enable})
+				vals[vOffOn] = propValue{value: on}
+				if timePattern.MatchString(c.Start) {
+					vals[vOffStart] = propValue{value: c.Start}
 				}
-				if c.End != "" {
-					end = c.End
+				if timePattern.MatchString(c.End) {
+					vals[vOffEnd] = propValue{value: c.End}
 				}
 			}
 		}
-		vals[vOffOn], vals[vOffStart], vals[vOffEnd] = propValue{value: on}, propValue{value: start}, propValue{value: end}
 	}
 	// The packed cleaning mode 4/23.
 	if f, ok := vals[propRef{4, 23}].num(); ok {
-		m, s, w := splitGroup(int(f), lifting)
+		m, s, w := splitGroup(int(f), liftingOf(vals))
 		vals[vPackMode], vals[vPackSelf], vals[vPackWater] = propValue{value: float64(m)}, propValue{value: float64(s)}, propValue{value: float64(w)}
 	}
 }
@@ -121,6 +122,17 @@ func autoRef0(key string) propRef {
 		}
 	}
 	return propRef{-1, 1000}
+}
+
+// liftingOf says whether the packed value uses two bits for the mode: a base
+// with self-wash (4/25) and an auto-empty base (15/3 that is not "never" = 3);
+// Tasshack: mop_pad_lifting = ... or (self_wash_base and auto_empty_base).
+func liftingOf(v values) bool {
+	if !v[propRef{4, 25}].ok() {
+		return false
+	}
+	c, ok := codeOf(v, propRef{15, 3})
+	return ok && c != 3
 }
 
 // splitGroup and combineGroup are Tasshack's DreameVacuumDevice.split_group_value /
@@ -169,26 +181,24 @@ func (e *cmdEnv) fresh(refs ...propRef) values {
 			out[r] = v
 		}
 	}
-	e.r.mu.Lock()
-	lifting := e.r.lifting
-	e.r.mu.Unlock()
-	derive(out, lifting)
+	derive(out)
 	return out
 }
 
-// confirmAndRefresh reports the state a successful command set and polls soon.
+// confirmAndRefresh reports the state a successful command set and polls soon;
+// only the properties the capability reads are asked for again.
 func (e *cmdEnv) confirmAndRefresh(st map[string]any) {
 	if st != nil {
 		e.r.confirm(e.spec.cap.ExternalID, st)
 	}
-	e.r.refreshSoon()
+	e.r.refreshSoon(e.spec.need...)
 }
 
 // buildEnv is what a catalog entry decides its existence with.
 type buildEnv struct {
 	pr      *probeResult
 	locale  string
-	lifting bool
+	lifting bool // the packed value probably has two mode bits (options only; the values decide at run time)
 	noPad   bool // the model table says the mop pad is no consumable
 }
 
@@ -421,9 +431,10 @@ func humidityOf(v values) (int, bool) {
 var wetnessFor = map[int]int{1: 5, 2: 16, 3: 27}
 
 // packedWrite changes one number of the packed cleaning mode: it reads 4/23
-// afresh (the value changes in the app too) and writes it back.
-func packedWrite(e *cmdEnv, lifting bool, change func(mode, self, water *int)) error {
-	vals, err := getProperties(e.ctx, e.cli, []propRef{{4, 23}})
+// (and what decides its layout) afresh, since the value changes in the app too,
+// and writes it back.
+func packedWrite(e *cmdEnv, change func(lifting bool, mode, self, water *int)) error {
+	vals, err := getProperties(e.ctx, e.cli, []propRef{{4, 23}, {4, 25}, {15, 3}})
 	if err != nil {
 		return err
 	}
@@ -431,15 +442,17 @@ func packedWrite(e *cmdEnv, lifting bool, change func(mode, self, water *int)) e
 	if !ok {
 		return &deviceError{Code: -1, Message: "the cleaning mode cannot be read"}
 	}
+	lifting := liftingOf(vals)
 	m, s, w := splitGroup(int(f), lifting)
-	change(&m, &s, &w)
+	change(lifting, &m, &s, &w)
 	return setProperty(e.ctx, e.cli, propRef{4, 23}, combineGroup(m, s, w))
 }
 
 // ---------------------------------------------------------------- numbers and texts
 
 func numberSpec(key, unit string, min, max, step float64, need []propRef, slow bool,
-	read func(v values) (float64, bool), avail func(v values) bool, write func(e *cmdEnv, x float64) error) *capSpec {
+	read func(v values) (float64, bool), avail func(v values) bool, lim func(v values) (float64, float64),
+	write func(e *cmdEnv, x float64) error) *capSpec {
 	return &capSpec{
 		cap: pluginsdk.Capability{Key: key, Type: pluginsdk.TypeNumber, ConfirmsState: true,
 			Attributes: map[string]any{"min": min, "max": max, "step": step, "unit": unit}},
@@ -458,9 +471,13 @@ func numberSpec(key, unit string, min, max, step float64, need []propRef, slow b
 			if name != "set_value" {
 				return pluginsdk.Errorf("invalid_args", "unknown command %q", name)
 			}
+			lo, hi := min, max
+			if lim != nil { // limits that depend on the device's state, read afresh
+				lo, hi = lim(e.fresh(need...))
+			}
 			x, ok := args["value"].(float64)
-			if !ok || math.IsNaN(x) || math.IsInf(x, 0) || x < min || x > max {
-				return pluginsdk.Errorf("invalid_args", "value must be a number from %v to %v", min, max)
+			if !ok || math.IsNaN(x) || math.IsInf(x, 0) || x < lo || x > hi {
+				return pluginsdk.Errorf("invalid_args", "value must be a number from %v to %v", lo, hi)
 			}
 			if step > 0 {
 				x = math.Round(x/step) * step
@@ -570,6 +587,12 @@ func writeOffPeak(e *cmdEnv, on *bool, start, end *string) error {
 	}
 	if end != nil {
 		curEnd = *end
+	}
+	if curStart == "" { // no configuration yet: Tasshack's defaults
+		curStart = "22:00"
+	}
+	if curEnd == "" {
+		curEnd = "08:00"
 	}
 	if curStart == curEnd {
 		return pluginsdk.Errorf("invalid_args", "start and end must differ")
@@ -717,7 +740,33 @@ var catalog = []catEntry{
 	}},
 
 	// Switches.
-	propSwitch("resume_cleaning", "Reinigung fortsetzen", "Resume cleaning", propRef{4, 11}, nil),
+	{"resume_cleaning", "Reinigung fortsetzen", "Resume cleaning", func(b *buildEnv) *capSpec {
+		if !b.pr.has(propRef{4, 11}) {
+			return nil
+		}
+		// Tasshack set_resume_cleaning writes 2 instead of 1 where the model has
+		// "auto charging" (a capability this plugin cannot see; the settings key
+		// SmartCharge is its sign) and reads "on" as exactly that value; here any
+		// value above 0 reads as on.
+		on := 1
+		if b.pr.hasAuto("SmartCharge") {
+			on = 2
+		}
+		sp := switchSpec("resume_cleaning", propRef{4, 11}, []propRef{{4, 11}}, func(e *cmdEnv, v bool) error {
+			if v {
+				return setProperty(e.ctx, e.cli, propRef{4, 11}, on)
+			}
+			return setProperty(e.ctx, e.cli, propRef{4, 11}, 0)
+		})
+		sp.state = func(v values) (map[string]any, bool) {
+			c, ok := codeOf(v, propRef{4, 11})
+			if !ok {
+				return nil, false
+			}
+			return map[string]any{"on": c > 0}, true
+		}
+		return sp
+	}},
 	propSwitch("carpet_boost", "Teppich-Boost", "Carpet boost", propRef{4, 12}, nil),
 	propSwitch("obstacle_avoidance", "Hindernisvermeidung", "Obstacle avoidance", propRef{4, 21}, nil),
 	propSwitch("customized_cleaning", "Individuelle Reinigung", "Customized cleaning", propRef{4, 26}, nil),
@@ -744,62 +793,116 @@ var catalog = []catEntry{
 		if !b.pr.has(propRef{4, 23}) || !selfWash(b) {
 			return nil
 		}
-		lifting := b.lifting
-		return selectSpecOf("cleaning_mode", enumCleaningMode, b.locale, []propRef{{4, 23}}, false,
-			func(v values) (int, bool) {
-				m, ok := codeOf(v, vPackMode)
-				if !ok {
-					return 0, false
-				}
-				// Tasshack's _cleaning_mode_changed: with a lifting mop 0 is "sweeping and
-				// mopping" and 2 is "sweeping"; 1 and 3 are as they are.
-				if lifting {
-					switch m {
-					case 0:
-						return 2, true
-					case 2:
-						return 0, true
-					}
-				}
-				return m, true
-			},
+		need := []propRef{{4, 23}, {4, 25}, {15, 3}, {4, 6}}
+		if b.pr.has(propRef{4, 45}) {
+			need = append(need, propRef{4, 45})
+		}
+		sp := selectSpecOf("cleaning_mode", enumCleaningMode, b.locale, need, false, cleaningModeOf,
 			func(e *cmdEnv, code int) error {
-				return packedWrite(e, lifting, func(m, _, _ *int) {
-					*m = code
-					if lifting {
-						switch code {
-						case 2:
-							*m = 0
-						case 0:
-							*m = 2
-						}
-					} else if code == 2 {
+				return packedWrite(e, func(lifting bool, m, _, _ *int) {
+					switch {
+					case lifting && code == 2:
+						*m = 0 // "sweeping and mopping" is 0 with a lifting mop, "sweeping" is 2
+					case lifting && code == 0:
+						*m = 2
+					case lifting:
+						*m = code
+					case code == 2:
 						*m = 0
+					default:
+						*m = code & 1
 					}
 				})
 			})
+		// Without a lifting mop the base has no "sweeping" and no "mopping after
+		// sweeping" to offer (Tasshack raises "unavailable" for them).
+		if b.lifting {
+			return sp
+		}
+		return limitOptions(sp, []string{"mopping", "sweeping_and_mopping"})
 	}},
 	{"mop_pad_humidity", "Wischpad-Feuchtigkeit", "Mop pad humidity", func(b *buildEnv) *capSpec {
 		if !b.pr.has(propRef{4, 23}) || !selfWash(b) {
 			return nil
 		}
-		lifting, wetness := b.lifting, b.pr.has(propRef{28, 1})
+		wetness := b.pr.has(propRef{28, 1})
 		return selectSpecOf("mop_pad_humidity", enumHumidity, b.locale, []propRef{{4, 23}, {28, 1}}, false, humidityOf,
 			func(e *cmdEnv, code int) error {
 				if wetness { // Tasshack _update_water_level: the wetness level is set instead
 					return setProperty(e.ctx, e.cli, propRef{28, 1}, wetnessFor[code])
 				}
-				return packedWrite(e, lifting, func(_, _, w *int) { *w = code })
+				return packedWrite(e, func(_ bool, _, _, w *int) { *w = code })
 			})
 	}},
-	propSelect("carpet_cleaning", "Teppichreinigung", "Carpet cleaning", propRef{4, 36}, enumCarpetCleaning, nil),
-	propSelect("drying_time", "Trocknungszeit", "Drying time", propRef{4, 40}, enumDryingTime, selfWash),
+	{"carpet_cleaning", "Teppichreinigung", "Carpet cleaning", func(b *buildEnv) *capSpec {
+		if !b.pr.has(propRef{4, 36}) {
+			return nil
+		}
+		// Only what Tasshack offers without model capabilities this plugin cannot
+		// see: "avoidance" and "adaptation", "remove mop" on a base that takes the
+		// mop off (4/45). "Ignore" (4/33 = 0), "adaptation without route", "vacuum and
+		// mop" and "cross" depend on capabilities (mop_pad_lifting_plus,
+		// auto_carpet_cleaning, carpet_crossing) and are not offered.
+		allowed := []string{"avoidance", "adaptation"}
+		if b.pr.has(propRef{4, 45}) {
+			allowed = append(allowed, "remove_mop")
+		}
+		need := []propRef{{4, 36}, {4, 45}}
+		sp := selectSpecOf("carpet_cleaning", enumCarpetCleaning, b.locale, need, true,
+			func(v values) (int, bool) {
+				c, ok := codeOf(v, propRef{4, 36})
+				if !ok {
+					return 0, false
+				}
+				if mount, _ := codeOf(v, propRef{4, 45}); c == 6 || (c == 3 && mount != 1) {
+					c = 2 // Tasshack: 6, and "remove mop" without an auto-mount base, read as adaptation
+				}
+				return c, true
+			},
+			func(e *cmdEnv, code int) error {
+				// Tasshack set_carpet_cleaning: turn the carpet recognition (4/33) on if it
+				// is off, then set the option; "remove mop" also turns the auto-mount (4/45) on.
+				cur := e.fresh(propRef{4, 33}, propRef{4, 45})
+				if r, ok := codeOf(cur, propRef{4, 33}); ok && r == 0 {
+					if err := setProperty(e.ctx, e.cli, propRef{4, 33}, 1); err != nil {
+						return err
+					}
+				}
+				if code == 3 {
+					if m, ok := codeOf(cur, propRef{4, 45}); ok && m != 1 {
+						if err := setProperty(e.ctx, e.cli, propRef{4, 45}, 1); err != nil {
+							return err
+						}
+					}
+				}
+				return setProperty(e.ctx, e.cli, propRef{4, 36}, code)
+			})
+		return limitOptions(sp, allowed)
+	}},
+	{"drying_time", "Trocknungszeit", "Drying time", func(b *buildEnv) *capSpec {
+		if !b.pr.has(propRef{4, 40}) || !selfWash(b) {
+			return nil
+		}
+		// Tasshack's default list is 2h..4h (status.drying_time_list); other lists
+		// depend on model capabilities this plugin cannot see.
+		return limitOptions(propSelect("drying_time", "", "", propRef{4, 40}, enumDryingTime, nil).build(b), []string{"2h", "3h", "4h"})
+	}},
 	propSelect("mop_wash_level", "Mopp-Waschmodus", "Mop wash level", propRef{4, 46}, enumMopWash, selfWash),
 	autoSelect("mop_extend_frequency", "Mopp-Ausfahrfrequenz", "Mop extend frequency", "ExtrFreq", enumMopExtend),
 	autoSelect("self_clean_frequency", "Selbstreinigungsfrequenz", "Self-clean frequency", "BackWashType", enumSelfCleanFreq),
 	autoSelect("cleaning_route", "Route", "Cleaning route", "CleanRoute", enumRoute),
 	autoSelect("cleangenius", "CleanGenius", "CleanGenius", "SmartHost", enumCleanGenius),
-	propSelect("auto_empty_mode", "Entleerungsmodus", "Auto-empty mode", propRef{15, 1}, enumAutoEmptyMode, nil),
+	{"auto_empty_mode", "Entleerungsmodus", "Auto-empty mode", func(b *buildEnv) *capSpec {
+		if !b.pr.has(propRef{15, 1}) {
+			return nil
+		}
+		// Tasshack has two lists (DreameVacuumAutoEmptyMode and ...ModeV2, chosen by a
+		// model capability); 0 = off, 1 = standard and 3 = low frequency mean the same
+		// in both, so only these can be written safely. 2 (high frequency or
+		// intelligent) and 4/5 are shown, not offered.
+		return limitOptions(propSelect("auto_empty_mode", "", "", propRef{15, 1}, enumAutoEmptyMode, nil).build(b),
+			[]string{"off", "standard", "low_frequency"})
+	}},
 
 	// Numbers.
 	{"volume", "Lautstärke", "Volume", func(b *buildEnv) *capSpec {
@@ -807,7 +910,7 @@ var catalog = []catEntry{
 			return nil
 		}
 		return numberSpec("volume", "%", 0, 100, 1, []propRef{{7, 1}}, true,
-			func(v values) (float64, bool) { return v[propRef{7, 1}].num() }, nil,
+			func(v values) (float64, bool) { return v[propRef{7, 1}].num() }, nil, nil,
 			func(e *cmdEnv, x float64) error {
 				if err := setProperty(e.ctx, e.cli, propRef{7, 1}, int(x)); err != nil {
 					return err
@@ -822,20 +925,22 @@ var catalog = []catEntry{
 			return nil
 		}
 		return numberSpec("wetness_level", "", 1, 32, 1, []propRef{{28, 1}}, true,
-			func(v values) (float64, bool) { return v[propRef{28, 1}].num() }, nil,
+			func(v values) (float64, bool) { return v[propRef{28, 1}].num() }, nil, nil,
 			func(e *cmdEnv, x float64) error { return setProperty(e.ctx, e.cli, propRef{28, 1}, int(x)) })
 	}},
 	{"self_clean_area", "Selbstreinigungsbereich", "Self-clean area", func(b *buildEnv) *capSpec {
 		if !b.pr.has(propRef{4, 23}) || !selfWash(b) {
 			return nil
 		}
-		lifting := b.lifting
 		freq := autoRef("BackWashType")
 		hasFreq := b.pr.hasAuto("BackWashType")
-		return numberSpec("self_clean_area", "m²", 10, 35, 1, []propRef{{4, 23}, settingsRef}, false,
+		route := b.pr.hasAuto("CleanRoute")
+		lim := func(v values) (float64, float64) { lo, hi, _, _ := selfCleanLimits(v, route); return lo, hi }
+		return numberSpec("self_clean_area", "m²", 10, 35, 1, []propRef{{4, 23}, settingsRef, {28, 1}}, true,
 			func(v values) (float64, bool) {
+				lo, hi := lim(v)
 				if s, ok := v[vPackSelf].num(); ok && s > 0 {
-					return s, true
+					return math.Min(math.Max(s, lo), hi), true // Tasshack clamps what it shows
 				}
 				return 20, v[vPackSelf].code == 0 && v[vPackSelf].value != nil // the default of Tasshack
 			},
@@ -845,27 +950,29 @@ var catalog = []catEntry{
 				}
 				f := selfCleanFreq(v, freq)
 				return f != 2 && f != 4
-			},
+			}, lim,
 			func(e *cmdEnv, x float64) error {
-				return packedWrite(e, lifting, func(_, s, _ *int) { *s = int(x) })
+				return packedWrite(e, func(_ bool, _, s, _ *int) { *s = int(x) })
 			})
 	}},
 	{"self_clean_time", "Selbstreinigungszeit", "Self-clean time", func(b *buildEnv) *capSpec {
 		if !b.pr.has(propRef{4, 23}) || !selfWash(b) || !b.pr.hasAuto("BackWashType") {
 			return nil
 		}
-		lifting := b.lifting
 		freq := autoRef("BackWashType")
-		return numberSpec("self_clean_time", "min", 10, 50, 5, []propRef{{4, 23}, settingsRef}, false,
+		route := b.pr.hasAuto("CleanRoute")
+		lim := func(v values) (float64, float64) { _, _, lo, hi := selfCleanLimits(v, route); return lo, hi }
+		return numberSpec("self_clean_time", "min", 10, 50, 5, []propRef{{4, 23}, settingsRef, {28, 1}}, true,
 			func(v values) (float64, bool) {
+				lo, hi := lim(v)
 				if s, ok := v[vPackSelf].num(); ok && s > 0 {
-					return s, true
+					return math.Min(math.Max(s, lo), hi), true
 				}
 				return 25, v[vPackSelf].code == 0 && v[vPackSelf].value != nil
 			},
-			func(v values) bool { return selfCleanFreq(v, freq) == 2 },
+			func(v values) bool { return selfCleanFreq(v, freq) == 2 }, lim,
 			func(e *cmdEnv, x float64) error {
-				return packedWrite(e, lifting, func(_, s, _ *int) { *s = int(x) })
+				return packedWrite(e, func(_ bool, _, s, _ *int) { *s = int(x) })
 			})
 	}},
 
@@ -893,7 +1000,10 @@ var catalog = []catEntry{
 		return buttonSpec("start_auto_empty", nil, func(e *cmdEnv) error { return callAction(e.ctx, e.cli, actRef{15, 1}) })
 	}},
 	{"clear_warning", "Warnungen löschen", "Clear warnings", func(b *buildEnv) *capSpec {
-		if !b.pr.has(propRef{2, 2}) {
+		// Tasshack offers it on every model, but the warnings that can be cleared
+		// (and the codes of older models: legacy_warnings) differ; here only on
+		// bases with self-wash or a low-water warning, the models of that code table.
+		if !b.pr.has(propRef{2, 2}) || !(selfWash(b) || b.pr.has(propRef{4, 41})) {
 			return nil
 		}
 		return buttonSpec("clear_warning", []propRef{{2, 2}, {4, 41}, {4, 60}}, clearWarning)
@@ -911,15 +1021,20 @@ var catalog = []catEntry{
 		if !selfWash(b) {
 			return nil
 		}
-		return buttonSpec("toggle_washing", []propRef{{4, 25}}, func(e *cmdEnv) error {
-			// Tasshack toggle_washing: pause ("1,0") while washing, resume ("1,1") when
-			// paused, otherwise start ("2,1").
+		return buttonSpec("toggle_washing", washNeed, func(e *cmdEnv) error {
+			// Tasshack toggle_washing: pause ("1,0") while washing (status 1) or adding
+			// clean water (5), resume ("1,1") when paused (4), otherwise start ("2,1")
+			// if washing is available.
 			arg := "2,1"
 			switch c, _ := codeOf(e.vals, propRef{4, 25}); c {
-			case 1:
+			case 1, 5:
 				arg = "1,0"
 			case 4:
 				arg = "1,1"
+			default:
+				if !washingAvailable(e.vals) {
+					return pluginsdk.Errorf("unavailable_now", "washing cannot be started now (no mop, the robot is working or the base is busy)")
+				}
 			}
 			return callActionIn(e.ctx, e.cli, washAction, washArg(arg))
 		})
@@ -928,10 +1043,12 @@ var catalog = []catEntry{
 		if !selfWash(b) {
 			return nil
 		}
-		return buttonSpec("toggle_drying", []propRef{{4, 25}}, func(e *cmdEnv) error {
+		return buttonSpec("toggle_drying", washNeed, func(e *cmdEnv) error {
 			arg := "3,1" // Tasshack start_drying / stop_drying ("3,0")
 			if c, _ := codeOf(e.vals, propRef{4, 25}); c == 2 {
 				arg = "3,0"
+			} else if !dryingAvailable(e.vals) {
+				return pluginsdk.Errorf("unavailable_now", "drying cannot be started now (the robot is not docked with a mop, or it is working)")
 			}
 			return callActionIn(e.ctx, e.cli, washAction, washArg(arg))
 		})
@@ -1018,6 +1135,9 @@ func buildCatalog(b *buildEnv) []capSpec {
 	for _, e := range catalog {
 		if s := e.build(b); s != nil {
 			s.cap.Key = e.key
+			if g, ok := gates[e.key]; ok {
+				s = gate(s, g)
+			}
 			out = append(out, *s)
 		}
 	}
@@ -1025,4 +1145,193 @@ func buildCatalog(b *buildEnv) []capSpec {
 		out = append(out, *s)
 	}
 	return out
+}
+
+// limitOptions offers only some of the options of a select (the others are
+// still shown if the device reports them).
+func limitOptions(s *capSpec, allowed []string) *capSpec {
+	if s == nil {
+		return nil
+	}
+	s.cap.Attributes["options"] = allowed
+	inner := s.cmd
+	s.cmd = func(e *cmdEnv, name string, args map[string]any) error {
+		if name == "select_option" {
+			opt, _ := args["option"].(string)
+			ok := false
+			for _, a := range allowed {
+				ok = ok || a == opt
+			}
+			if !ok {
+				return pluginsdk.Errorf("invalid_args", "option %q is not one of %v", opt, allowed)
+			}
+		}
+		return inner(e, name, args)
+	}
+	return s
+}
+
+// mopInstalled: Tasshack's water_tank_or_mop_installed (4/6 is 1, 2, 3 or 10);
+// a device without 4/6 is taken to have one.
+func mopInstalled(v values) bool {
+	c, ok := codeOf(v, propRef{4, 6})
+	return !ok || c == 1 || c == 2 || c == 3 || c == 10
+}
+
+// cleaningModeOf is the cleaning mode (0 sweeping, 1 mopping, 2 sweeping and
+// mopping, 3 mopping after sweeping) like Tasshack's _cleaning_mode_changed
+// for a base with self-wash.
+func cleaningModeOf(v values) (int, bool) {
+	m, ok := codeOf(v, vPackMode)
+	if !ok {
+		return 0, false
+	}
+	lifting := liftingOf(v)
+	if m == 3 {
+		return 3, true
+	}
+	if !lifting {
+		switch {
+		case !mopInstalled(v):
+			return 0, true
+		case m == 1:
+			return 1, true
+		}
+		return 2, true
+	}
+	mount, _ := codeOf(v, propRef{4, 45})
+	switch {
+	case (!mopInstalled(v) && mount != 1) || m == 2:
+		return 0, true
+	case m == 0:
+		return 2, true
+	}
+	return m, true
+}
+
+// selfCleanLimits are the limits of the self-clean area and time like
+// Tasshack's _calculate_self_clean_area_limits for a base that is not a
+// "mop clean frequency" model: area 10..35 (30 without a cleaning route),
+// time 10..50; with a wetness level above 26 the area is at most 20 and the
+// time 10..20. The per-model overrides (small tank, fixed defaults) are not
+// known to this plugin.
+func selfCleanLimits(v values, route bool) (amin, amax, tmin, tmax float64) {
+	amin, amax, tmin, tmax = 10, 35, 10, 50
+	if !route {
+		amax = 30
+	}
+	if w, ok := v[propRef{28, 1}].num(); ok && w > 26 {
+		amax, tmax = 20, 20
+	}
+	return
+}
+
+// The gates below make a capability unavailable where Tasshack's
+// PROPERTY_AVAILABILITY locks the setting (a running mapping, CleanGenius, a
+// base that is washing, ...), as far as the values tell.
+
+func fastMapping(v values) bool {
+	st, _ := codeOf(v, propRef{4, 1})
+	ts, _ := codeOf(v, propRef{4, 7})
+	return st == 21 || ts == 5
+}
+
+func cleangeniusActive(v values) bool {
+	g, ok := codeOf(v, autoRef("SmartHost"))
+	ts, _ := codeOf(v, propRef{4, 7})
+	return ok && g != 0 && mopInstalled(v) && ts != 2 && ts != 4
+}
+
+func returningToWash(v values) bool {
+	c, _ := codeOf(v, propRef{4, 25})
+	return c == 3 || c == 6 || c == 7
+}
+
+// startedOf: Tasshack's status.started (an active task).
+func startedOf(v values) bool {
+	ts, _ := codeOf(v, propRef{4, 7})
+	st, _ := codeOf(v, propRef{4, 1})
+	switch st {
+	case 2, 4, 18, 19, 20, 21, 22, 23, 24, 25, 26:
+		return true
+	}
+	return ts != 0 && ts != 11
+}
+
+func flagIs(v values, r propRef, want int) bool {
+	c, ok := codeOf(v, r)
+	return ok && c == want
+}
+
+var gates = map[string]func(v values) bool{
+	"suction": func(v values) bool {
+		m, ok := cleaningModeOf(v)
+		return !(ok && m == 1) && !fastMapping(v) && !cleangeniusActive(v)
+	},
+	"cleaning_mode": func(v values) bool { return !fastMapping(v) && !cleangeniusActive(v) && !returningToWash(v) },
+	"mop_pad_humidity": func(v values) bool {
+		m, ok := cleaningModeOf(v)
+		return mopInstalled(v) && !(ok && m == 0) && !fastMapping(v) && !cleangeniusActive(v)
+	},
+	"wetness_level": func(v values) bool {
+		m, ok := cleaningModeOf(v)
+		return mopInstalled(v) && !(ok && m == 0) && !fastMapping(v) && !cleangeniusActive(v)
+	},
+	"drying_time":          func(v values) bool { return !flagIs(v, autoRef("AutoDry"), 0) },
+	"mop_wash_level":       func(v values) bool { return flagIs(v, propRef{4, 34}, 1) },
+	"self_clean_frequency": func(v values) bool { return flagIs(v, propRef{4, 34}, 1) },
+	"drying_progress":      func(v values) bool { return flagIs(v, propRef{4, 25}, 2) },
+	"task_type":            func(v values) bool { c, ok := codeOf(v, propRef{4, 58}); return ok && c > 0 },
+	"low_water_warning":    func(v values) bool { return !flagIs(v, propRef{4, 51}, 1) },
+	"customized_cleaning":  func(v values) bool { return !startedOf(v) && !cleangeniusActive(v) },
+}
+
+// gateNeed are the properties the gates read besides the capability's own.
+var gateNeed = []propRef{{4, 1}, {4, 7}, {4, 6}, {4, 25}, {4, 34}, {4, 51}, {4, 23}}
+
+// gate makes a capability unavailable where ok says the setting is locked.
+func gate(s *capSpec, ok func(v values) bool) *capSpec {
+	inner := s.state
+	s.state = func(v values) (map[string]any, bool) {
+		if !ok(v) {
+			return nil, false
+		}
+		return inner(v)
+	}
+	s.need = append(s.need, gateNeed...)
+	return s
+}
+
+// washNeed are the values the wash and dry buttons decide with.
+var washNeed = []propRef{{2, 1}, {3, 2}, {4, 1}, {4, 6}, {4, 25}, {15, 5}}
+
+// robotWorks: the values of the state property 2/1 in which the robot works
+// (sweeping, returning, mopping, ...): Tasshack's "started" / "running".
+func robotWorks(v values) bool {
+	switch c, _ := codeOf(v, propRef{2, 1}); c {
+	case 1, 5, 7, 9, 10, 11, 12, 15, 17, 18, 19, 20, 25, 26, 27, 28, 31, 32, 33, 37, 38:
+		return true
+	}
+	return startedOf(v)
+}
+
+// washingAvailable: Tasshack's washing_available as far as the values tell: a
+// mop is installed or in the station, nothing is washing, returning, emptying
+// or cleaning, and the robot is not working.
+func washingAvailable(v values) bool {
+	t, hasTank := codeOf(v, propRef{4, 6})
+	if hasTank && !mopInstalled(v) && t != 99 {
+		return false
+	}
+	base, _ := codeOf(v, propRef{4, 25})
+	empty, _ := codeOf(v, propRef{15, 5})
+	return base == 0 && empty != 1 && !robotWorks(v)
+}
+
+// dryingAvailable: Tasshack's drying_available: docked (charging), a mop
+// installed, not washing, the robot not working.
+func dryingAvailable(v values) bool {
+	ch, _ := codeOf(v, propRef{3, 2})
+	base, _ := codeOf(v, propRef{4, 25})
+	return mopInstalled(v) && (ch == 1 || ch == 3) && (base == 0 || base == 2) && !robotWorks(v)
 }

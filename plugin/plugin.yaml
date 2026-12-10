@@ -29,6 +29,7 @@ ui:
     - {id: refresh, min: admin}
     - {id: list, min: admin}
     - {id: remove, min: admin}
+    - {id: redetect, min: admin}   # detect the functions of one vacuum again
     - {id: discover, min: admin}   # miIO hello broadcast on the private IPv4 networks
     - {id: add, min: admin}
     - {id: cloud_login, min: admin}   # provider dreamehome (Dreame app) or xiaomi (Mi Home); the password is used for this call only

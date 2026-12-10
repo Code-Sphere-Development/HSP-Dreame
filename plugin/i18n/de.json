@@ -19,6 +19,8 @@
   "dreame.ui.source.config": "Plugin-Konfiguration",
   "dreame.ui.in_config": "in der Plugin-Konfiguration (dort ändern)",
   "dreame.ui.shadowed": "von der Plugin-Konfiguration verdeckt",
+  "dreame.ui.redetect": "Funktionen neu erkennen",
+  "dreame.ui.redetected": "Die Funktionen von „{name}“ werden neu erkannt.",
   "dreame.ui.remove": "Entfernen",
   "dreame.ui.remove_confirm": "„{name}“ entfernen?",
   "dreame.ui.remove_yes": "Ja, entfernen",

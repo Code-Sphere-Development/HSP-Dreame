@@ -129,7 +129,7 @@ func TestFirstRoundReportsDeviceAndStates(t *testing.T) {
 		"main_brush_life,main_brush_hours,side_brush_life,side_brush_hours,filter_life,filter_hours," +
 		"total_cleanings,total_area,total_time,dnd,model,firmware," +
 		// what the detection adds for a device that answers these (catalog.go)
-		"charging_status,mapping_time,reset_main_brush,reset_side_brush,reset_filter,clear_warning"
+		"charging_status,mapping_time,reset_main_brush,reset_side_brush,reset_filter"
 	if got := strings.Join(capKeys(d), ","); got != want {
 		t.Errorf("capabilities\n got %s\nwant %s", got, want)
 	}
@@ -163,7 +163,7 @@ func TestFirstRoundReportsDeviceAndStates(t *testing.T) {
 	checks := map[string]map[string]any{
 		"vacuum":          {"state": "charging", "code": 6.0},
 		"state":           {"value": "charging", "code": 6.0},
-		"error":           {"value": "Kein Fehler", "code": 0.0},
+		"error":           {"value": "no_error", "code": 0.0, "raw_code": 0.0},
 		"battery":         {"value": 87.0},
 		"charging":        {"on": true},
 		"suction":         {"option": "standard"},
@@ -211,7 +211,7 @@ func TestGermanAndEnglishNamesAndLabels(t *testing.T) {
 		if labels["charging"] != want.state {
 			t.Errorf("%q: state label %q", locale, labels["charging"])
 		}
-		if got := capByKey(t, d, "error").Attributes["value_labels"].(map[string]string)["12"]; got != want.errText {
+		if got := capByKey(t, d, "error").Attributes["value_labels"].(map[string]string)[errorIDs[12]]; got != want.errText {
 			t.Errorf("%q: error label %q", locale, got)
 		}
 		if got := capByKey(t, d, "suction").Attributes["value_labels"].(map[string]string)["strong"]; got != want.suction {
@@ -253,8 +253,11 @@ func TestStateAndErrorLabelsCoverTheirTables(t *testing.T) {
 			if tx[0] == "" || tx[1] == "" {
 				t.Errorf("error %d lacks a text", code)
 			}
-			if el[itoaTest(code)] == "" {
+			if el[errorID(code)] == "" {
 				t.Errorf("error %d has no label", code)
+			}
+			if _, ok := errorIDs[code]; !ok {
+				t.Errorf("error %d has no identifier", code)
 			}
 		}
 	}
@@ -287,7 +290,7 @@ func TestStateAndErrorFollowTheDevice(t *testing.T) {
 	if st := r.state("vacuum"); st.reported["state"] != "error" || st.reported["code"] != 4.0 {
 		t.Errorf("vacuum %+v", st)
 	}
-	if st := r.state("error"); st.reported["value"] != "Hauptbürste blockiert" || st.reported["code"] != 12.0 {
+	if st := r.state("error"); st.reported["value"] != "brush" || st.reported["code"] != 12.0 {
 		t.Errorf("error %+v", st)
 	}
 	if st := r.state("charging"); st.reported["on"] != false {
@@ -582,7 +585,7 @@ func TestModelsWithoutAFunctionDoNotOfferIt(t *testing.T) {
 	r.round()
 	d := r.out.device()
 	got := strings.Join(capKeys(d), ",")
-	if got != "vacuum,state,error,battery,charging,suction,model,firmware,charging_status,clear_warning" {
+	if got != "vacuum,state,error,battery,charging,suction,model,firmware,charging_status" {
 		t.Errorf("capabilities %s", got)
 	}
 	if err := r.command("vacuum", "stop", nil); err != nil {
@@ -608,7 +611,7 @@ func TestUnknownModelOffersTheBasicsOnly(t *testing.T) {
 	r.f.setProps(map[propRef]any{{2, 1}: 6.0, {2, 2}: 0.0, {3, 1}: 87.0, {3, 2}: 1.0, {4, 2}: 12.0, {4, 3}: 20.0, {4, 4}: 1.0})
 	r.round()
 	got := strings.Join(capKeys(r.out.device()), ",")
-	if got != "vacuum,locate,state,error,battery,charging,suction,cleaning_time,cleaned_area,model,firmware,charging_status,mapping_time,clear_warning" {
+	if got != "vacuum,locate,state,error,battery,charging,suction,cleaning_time,cleaned_area,model,firmware,charging_status,mapping_time" {
 		t.Errorf("capabilities %s", got)
 	}
 	if st := r.state("vacuum"); st.avail != pluginsdk.Available {

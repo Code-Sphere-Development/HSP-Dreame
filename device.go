@@ -119,12 +119,14 @@ type runner struct {
 	order     []string
 	sent      map[string]string // external capability ID -> last report ("" = nothing sent / unknown)
 	pr        *probeResult      // what the detection found (nil: none, the model table alone)
-	lifting   bool              // layout of the packed cleaning mode
-	vals      values            // the last values read (and the virtual ones derived from them)
-	fastList  []propRef         // read with every poll
-	slowList  []propRef         // read every slowEvery
+	extra     map[propRef]bool  // properties a command asked to read again with the next poll
+	needProbe bool              // the detection failed or was not conclusive: try again later
+	probeAt   time.Time
+	forceNext bool      // the next connect repeats the detection from scratch (the page's "detect again")
+	vals      values    // the last values read (and the virtual ones derived from them)
+	fastList  []propRef // read with every poll
+	slowList  []propRef // read every slowEvery
 	lastSlow  time.Time
-	slowDue   bool // a command asked for the rarely changing values soon
 	fails     int
 	kind      string // outcome class of the last round, for one warning per change
 	lastErr   string
@@ -165,7 +167,7 @@ func (r *runner) quietNow() bool {
 
 func newRunner(cfg config, wantID uint32, locale string, out sink, mk func(host string) link, prevID string) *runner {
 	return &runner{cfg: cfg, wantID: wantID, locale: locale, out: newGuardedSink(out, cfg.Token), mk: mk, cli: mk(cfg.Host), prevID: prevID,
-		refresh: make(chan struct{}, 1), sent: map[string]string{}}
+		refresh: make(chan struct{}, 1), sent: map[string]string{}, extra: map[propRef]bool{}}
 }
 
 func capID(extID, key string) string { return extID + "-" + key }
@@ -212,37 +214,80 @@ func (r *runner) connect(ctx context.Context) error {
 		}
 		return err
 	}
-	pr, err := r.detect(ctx, info, ext)
-	if err != nil {
-		return err
+	r.mu.Lock()
+	force := r.forceNext
+	r.forceNext = false
+	r.mu.Unlock()
+	// A failed detection does not keep the vacuum from being reported: the
+	// model table, or what an earlier detection found, is used until it works.
+	pr := r.detect(ctx, info, ext, force)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return r.announce(info, ext, true, pr)
 }
 
+// redetectEvery is how often a failed or inconclusive detection is tried again.
+const redetectEvery = time.Minute
+
+// redetect makes the vacuum connect again and detect its functions from
+// scratch (the plugin page's button).
+func (r *runner) redetect() {
+	r.mu.Lock()
+	r.forceNext, r.connected = true, false
+	r.mu.Unlock()
+	r.poke()
+}
+
 // detect finds out what the device has (probe.go): the stored detection if
-// model and firmware are unchanged, else it asks the device and stores the
-// answer. nil without an error: the detection is not possible (a legacy model,
-// or the device did not answer conclusively); the model table alone is used.
-func (r *runner) detect(ctx context.Context, info deviceInfo, ext string) (*probeResult, error) {
+// model and firmware are unchanged, else it asks the device. Only what the
+// device clearly denies counts as missing; an answer that is not clear (a
+// timeout, an offline base station) leaves a property undecided, nothing is
+// stored then, and what an earlier detection found stays (the results are
+// merged, never replaced, except when force asks for a fresh start). nil: no
+// detection is possible (a legacy model, or nothing known yet); the model
+// table alone is used.
+func (r *runner) detect(ctx context.Context, info deviceInfo, ext string, force bool) *probeResult {
+	r.mu.Lock()
+	r.probeAt = time.Now()
+	r.mu.Unlock()
 	if profileFor(info.Model).layout != layoutDreame {
-		return nil, nil
+		return nil
 	}
-	if p := r.probes.load(ext, info.Model, info.FW); p != nil {
-		return p, nil
+	if !force {
+		if p := r.probes.load(ext, info.Model, info.FW); p != nil {
+			r.setNeedProbe(false)
+			return p
+		}
 	}
-	p, err := runProbe(ctx, r.cli, info.Model, info.FW)
-	if err != nil {
-		return nil, err
+	prev := r.probes.loadAny(ext, info.Model)
+	p, conclusive, err := runProbe(ctx, r.cli, info.Model, info.FW)
+	if err != nil || p == nil {
+		r.setNeedProbe(true)
+		r.out.Logf("warn", "the detection of the vacuum's functions did not work: the model table and the last detection are used")
+		return prev
 	}
-	if p == nil {
-		r.out.Logf("warn", "the detection of the vacuum's functions was not conclusive: only the model table is used")
-		return nil, nil
+	merged := p
+	if !force {
+		merged = mergeProbe(prev, p)
 	}
-	if err := r.probes.save(ext, p); err != nil {
+	if !conclusive {
+		r.setNeedProbe(true)
+		r.out.Logf("info", "the detection was not conclusive for every property; it is repeated later")
+		return merged
+	}
+	r.setNeedProbe(false)
+	if err := r.probes.save(ext, merged); err != nil {
 		r.out.Logf("warn", "the detection could not be stored: %v", err)
 	}
-	r.out.Logf("info", "detected %d properties and %d settings of the vacuum", len(p.Props), len(p.Auto))
-	return p, nil
+	r.out.Logf("info", "detected %d properties and %d settings of the vacuum", len(merged.Props), len(merged.Auto))
+	return merged
+}
+
+func (r *runner) setNeedProbe(b bool) {
+	r.mu.Lock()
+	r.needProbe = b
+	r.mu.Unlock()
 }
 
 // announce reports the device with the functions of its model; connected says
@@ -276,35 +321,33 @@ func (r *runner) announce(info deviceInfo, ext string, connected bool, pr *probe
 	}
 	r.prevID = ""
 	rf := prof.detected(pr).refs()
-	rf.restrict(pr)
-	fast, slow := rf.fastList(), rf.slowList()
-	seen := map[propRef]bool{}
-	for _, l := range [][]propRef{fast, slow} {
-		for _, p := range l {
-			seen[p] = true
-		}
+	if !prof.known { // what the model table has is never removed by the detection
+		rf.restrict(pr)
 	}
-	// What the catalog's capabilities read joins the lists (once).
+	fast, slow := rf.fastList(), rf.slowList()
+	inFast, inSlow := map[propRef]bool{}, map[propRef]bool{}
+	for _, p := range fast {
+		inFast[p] = true
+	}
+	for _, p := range slow {
+		inSlow[p] = true
+	}
+	// What the catalog's capabilities read joins the lists; a property that one
+	// capability reads fast and another slow is read fast.
 	for _, id := range order {
 		sp := byID[id]
 		for _, p := range sp.need {
-			if seen[p] {
-				continue
-			}
-			seen[p] = true
-			if sp.slow {
+			switch {
+			case sp.slow && !inFast[p] && !inSlow[p]:
+				inSlow[p] = true
 				slow = append(slow, p)
-			} else {
+			case !sp.slow && !inFast[p]:
+				inFast[p] = true
 				fast = append(fast, p)
 			}
 		}
 	}
-	// A property that one capability reads fast and another slow is read fast.
 	slowOnly := slow[:0:0]
-	inFast := map[propRef]bool{}
-	for _, p := range fast {
-		inFast[p] = true
-	}
 	for _, p := range slow {
 		if !inFast[p] {
 			slowOnly = append(slowOnly, p)
@@ -313,8 +356,8 @@ func (r *runner) announce(info deviceInfo, ext string, connected bool, pr *probe
 	r.mu.Lock()
 	r.connected, r.extID, r.prof, r.rf, r.info = connected, ext, prof, rf, info
 	r.specs, r.order, r.sent = byID, order, map[string]string{}
-	r.pr, r.lifting = pr, pr.has(propRef{4, 25}) && pr.has(propRef{15, 3})
-	r.fastList, r.slowList, r.vals, r.lastSlow, r.slowDue = fast, slowOnly, values{}, time.Time{}, false
+	r.pr = pr
+	r.fastList, r.slowList, r.vals, r.lastSlow, r.extra = fast, slowOnly, values{}, time.Time{}, map[propRef]bool{}
 	r.mu.Unlock()
 	if connected && !prof.known {
 		r.out.Logf("info", "model %q is not in the mapping table: only the basic functions are offered", info.Model)
@@ -482,12 +525,34 @@ func (r *runner) poll(ctx context.Context) error {
 	if every <= 0 {
 		every = slowEveryDefault
 	}
-	doSlow := r.slowDue || r.lastSlow.IsZero() || time.Since(r.lastSlow) >= every
+	doSlow := r.lastSlow.IsZero() || time.Since(r.lastSlow) >= every
 	if doSlow {
 		list = append(list, r.slowList...)
+	} else {
+		// Only the slow values a command touched, not all of them.
+		for _, p := range r.slowList {
+			if r.extra[p] {
+				list = append(list, p)
+			}
+		}
 	}
-	lifting := r.lifting
+	r.extra = map[propRef]bool{}
+	again := r.needProbe && time.Since(r.probeAt) >= redetectEvery
+	info, ext := r.info, r.extID
 	r.mu.Unlock()
+	if again {
+		// An earlier detection failed or was not conclusive: try again, and report
+		// the device anew if it found more.
+		r.mu.Lock()
+		old := r.pr
+		r.mu.Unlock()
+		if np := r.detect(ctx, info, ext, false); !sameProbe(old, np) {
+			if err := r.announce(info, ext, true, np); err != nil {
+				return err
+			}
+			return nil // the next round reads with the new lists
+		}
+	}
 	got, err := getProperties(ctx, cli, list)
 	if err != nil {
 		return err
@@ -501,9 +566,9 @@ func (r *runner) poll(ctx context.Context) error {
 		r.vals[p] = v
 	}
 	if doSlow {
-		r.lastSlow, r.slowDue = time.Now(), false
+		r.lastSlow = time.Now()
 	}
-	derive(r.vals, lifting)
+	derive(r.vals)
 	snap := make(values, len(r.vals))
 	for k, v := range r.vals {
 		snap[k] = v
@@ -516,11 +581,14 @@ func (r *runner) poll(ctx context.Context) error {
 // errNotAnswered is the code of a property the answer did not mention.
 const errNotAnswered = -99999
 
-// refreshSoon asks for the rarely changing values too with the next polls (a
-// command may have changed one) and polls now and once more shortly after.
-func (r *runner) refreshSoon() {
+// refreshSoon asks for the given properties too with the next poll (a command
+// may have changed them; the rarely changing values are not all read again) and
+// polls now and once more shortly after.
+func (r *runner) refreshSoon(refs ...propRef) {
 	r.mu.Lock()
-	r.slowDue = true
+	for _, p := range refs {
+		r.extra[p] = true
+	}
 	r.mu.Unlock()
 	r.pokeSoon()
 }

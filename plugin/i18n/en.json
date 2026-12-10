@@ -19,6 +19,8 @@
   "dreame.ui.source.config": "Plugin configuration",
   "dreame.ui.in_config": "in the plugin configuration (change it there)",
   "dreame.ui.shadowed": "hidden by the plugin configuration",
+  "dreame.ui.redetect": "Detect functions again",
+  "dreame.ui.redetected": "The functions of “{name}” are being detected again.",
   "dreame.ui.remove": "Remove",
   "dreame.ui.remove_confirm": "Remove “{name}”?",
   "dreame.ui.remove_yes": "Yes, remove",
