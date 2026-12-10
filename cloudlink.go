@@ -88,6 +88,12 @@ func (l *cloudLink) identify(ctx context.Context) (deviceInfo, string, error) {
 // Call sends the MIoT call through the cloud. Over the cloud the "did" of a
 // set_properties and action request is the cloud device ID (Tasshack's
 // protocol.py set_properties / action); a get_properties keeps its labels.
+// Tasshack's get_properties "did" (device.py _request_properties) is the
+// index of its own property enum (str(prop.value)), which this plugin does not
+// have; its answer handler (_handle_properties) falls back to the answer's
+// siid/piid when the did is not one of its enum values. So the did is only an
+// echoed label here too ("p<siid>.<piid>"), and the answer is matched by
+// siid/piid, or by the label if the cloud leaves those out.
 func (l *cloudLink) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	a, err := l.account()
 	if err != nil {

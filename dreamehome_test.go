@@ -943,3 +943,295 @@ func TestReasonTextFollowsTheLocale(t *testing.T) {
 		t.Error("an SDK reason was rewritten")
 	}
 }
+
+// --- review follow-up ------------------------------------------------------------------------
+
+func TestNetKindCanceled(t *testing.T) {
+	if got := netKind(&url.Error{Op: "Post", URL: "https://x", Err: context.Canceled}); got != "canceled" {
+		t.Errorf("%s", got)
+	}
+	if got := netKind(&url.Error{Op: "Post", URL: "https://x", Err: context.DeadlineExceeded}); got != "timeout" {
+		t.Errorf("%s", got)
+	}
+}
+
+// Signing in again with the same account reconnects the stored vacuums by itself: no removal.
+func TestDreameRelogReconnectsKnownVacuumsWithoutRemoving(t *testing.T) {
+	fd := newFakeDreame(t)
+	m := dreameRig(t, fd)
+	m.addDreame(fdCloudDID)
+	m.roundAll()
+	fd.advance(3 * time.Hour)
+	fd.rejectRef = true
+	m.roundAll()
+	if st := m.out.state(fdExt + "-battery"); st.avail != pluginsdk.Unavailable {
+		t.Fatalf("%+v", st)
+	}
+	fd.rejectRef = false
+	res, err := m.dreameLogin(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mustJSON(res["reconnected"]); got != `["Flur"]` {
+		t.Errorf("reconnected %s", got)
+	}
+	m.roundAll() // no restart, no add_cloud
+	if st := m.out.state(fdExt + "-battery"); st.avail != pluginsdk.Available || st.reported["value"] != 87.0 {
+		t.Errorf("%+v", st)
+	}
+	m.out.mu.Lock()
+	removed := len(m.out.removed)
+	m.out.mu.Unlock()
+	if removed != 0 {
+		t.Errorf("%d devices removed", removed)
+	}
+	if l := m.listed(); len(l) != 1 || l[0]["needs_login"] != false {
+		t.Errorf("%v", l)
+	}
+	raw, _ := os.ReadFile(filepath.Join(m.dir, accountFile))
+	if !strings.Contains(string(raw), "ref-token-") || strings.Contains(string(raw), "ref-token-1") {
+		t.Errorf("the new sign-in was not stored: %s", raw)
+	}
+}
+
+// A dead sign-in is reported once; the rounds after that neither send the device and states again nor ask the cloud.
+func TestDreameDeadSignInStaysQuietUntilANewLogin(t *testing.T) {
+	fd := newFakeDreame(t)
+	m := dreameRig(t, fd)
+	m.addDreame(fdCloudDID)
+	m.roundAll()
+	fd.advance(3 * time.Hour)
+	fd.rejectRef = true
+	m.roundAll()
+	upserts, history, grants, lists := m.out.upserts(), len(m.out.history), len(fd.grantList()), len(fd.callsTo("/listV2"))
+	for i := 0; i < 5; i++ {
+		m.roundAll()
+	}
+	if m.out.upserts() != upserts || len(m.out.history) != history || len(fd.grantList()) != grants || len(fd.callsTo("/listV2")) != lists {
+		t.Errorf("not quiet: upserts %d->%d, states %d->%d, grants %d->%d", upserts, m.out.upserts(), history, len(m.out.history), grants, len(fd.grantList()))
+	}
+	fd.rejectRef = false
+	if _, err := m.dreameLogin(nil); err != nil {
+		t.Fatal(err)
+	}
+	m.roundAll()
+	if st := m.out.state(fdExt + "-battery"); st.avail != pluginsdk.Available {
+		t.Errorf("%+v", st)
+	}
+}
+
+// After a restart with a dead sign-in the vacuum is announced once, not every round.
+func TestDreameRestartWithDeadSignInAnnouncesOnce(t *testing.T) {
+	fd := newFakeDreame(t)
+	m := dreameRig(t, fd)
+	m.addDreame(fdCloudDID)
+	fd.rejectRef = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := newFakeSink()
+	h2 := &handler{manual: true, dataDir: m.dir, locale: "de", dreame: fd.cloud()}
+	if err := h2.start(ctx, out, cfgJSON(map[string]any{})); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		for _, r := range h2.runners() {
+			r.round(ctx)
+		}
+	}
+	if out.upserts() != 1 {
+		t.Errorf("%d upserts", out.upserts())
+	}
+	n := len(out.history)
+	for _, r := range h2.runners() {
+		r.round(ctx)
+	}
+	if len(out.history) != n {
+		t.Error("states were sent again")
+	}
+}
+
+// A refresh that the caller gave up on still ends with the rotated token kept and stored.
+func TestDreameRefreshSurvivesACanceledCaller(t *testing.T) {
+	fd := newFakeDreame(t)
+	fd.expiresIn = 3600
+	a := newTestAccount(t, fd)
+	var saved []dreameState
+	a.save = func(s dreameState) error { saved = append(saved, s); return nil }
+	if err := a.login(context.Background(), fdUser, fdPassword); err != nil {
+		t.Fatal(err)
+	}
+	fd.advance(2 * time.Hour)
+	hold := make(chan struct{})
+	fd.mu.Lock()
+	fd.tokenHold, fd.tokenSeen = hold, make(chan struct{}, 1)
+	seen := fd.tokenSeen
+	fd.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := a.ensure(ctx); done <- err }()
+	<-seen
+	cancel() // the poll / command is abandoned while the renewal is on its way
+	close(hold)
+	<-done
+	st := a.state()
+	if st.Refresh != "ref-token-2" || a.needsLogin() {
+		t.Errorf("state %+v", st)
+	}
+	if len(saved) != 2 || saved[1].Refresh != "ref-token-2" {
+		t.Errorf("saved %+v", saved)
+	}
+}
+
+// Several vacuums of an account do not each retry a refresh that failed for lack of a network.
+func TestDreameRefreshFailureIsNotRepeatedByEveryRunner(t *testing.T) {
+	fd := newFakeDreame(t)
+	fd.expiresIn = 3600
+	a := newTestAccount(t, fd)
+	if err := a.login(context.Background(), fdUser, fdPassword); err != nil {
+		t.Fatal(err)
+	}
+	fd.advance(2 * time.Hour)
+	fd.mu.Lock()
+	fd.tokenStatus = 503
+	fd.mu.Unlock()
+	var un *unreachableError
+	for i := 0; i < 4; i++ {
+		if _, err := a.ensure(context.Background()); !errors.As(err, &un) || un.Kind != "http 503" {
+			t.Fatalf("%v", err)
+		}
+	}
+	if n := len(fd.callsTo("/oauth/token")); n != 2 { // the login and one refresh
+		t.Errorf("token requests %d", n)
+	}
+	fd.advance(dreameRefreshBackoff + time.Second)
+	fd.mu.Lock()
+	fd.tokenStatus = 0
+	fd.mu.Unlock()
+	if _, err := a.ensure(context.Background()); err != nil {
+		t.Error(err)
+	}
+}
+
+// A sign-in that cannot be stored is logged and shown; a retired account never writes the file.
+func TestDreameSaveFailureIsVisibleAndRetiredAccountsDoNotWrite(t *testing.T) {
+	fd := newFakeDreame(t)
+	fd.expiresIn = 3600
+	a := newTestAccount(t, fd)
+	var warns []string
+	var writes int
+	fail := true
+	a.warn = func(s string) { warns = append(warns, s) }
+	a.save = func(dreameState) error {
+		writes++
+		if fail {
+			return errors.New("disk full /secret/path")
+		}
+		return nil
+	}
+	if err := a.login(context.Background(), fdUser, fdPassword); err != nil {
+		t.Fatal(err)
+	}
+	if !a.saveFailed() || len(warns) != 1 || strings.Contains(warns[0], "secret") || strings.Contains(warns[0], "ref-token") {
+		t.Errorf("%v %v", a.saveFailed(), warns)
+	}
+	fd.advance(2 * time.Hour)
+	if _, err := a.ensure(context.Background()); err != nil || len(warns) != 1 { // still failing: no second warning
+		t.Errorf("%v %v", err, warns)
+	}
+	fail = false
+	fd.advance(2 * time.Hour)
+	if _, err := a.ensure(context.Background()); err != nil || a.saveFailed() || len(warns) != 2 {
+		t.Errorf("%v %v", err, warns)
+	}
+	a.disarm()
+	before := writes
+	fd.advance(2 * time.Hour)
+	if _, err := a.ensure(context.Background()); err != nil || writes != before {
+		t.Errorf("a retired account wrote (%d -> %d)", before, writes)
+	}
+}
+
+// Replacing the account while the old one refreshes: the old one must not overwrite the file.
+func TestDreameOldAccountRefreshingDuringReplacementDoesNotWriteBack(t *testing.T) {
+	fd := newFakeDreame(t)
+	fd.expiresIn = 3600
+	m := dreameRig(t, fd)
+	m.addDreame(fdCloudDID)
+	old := m.h.account()
+	fd.advance(2 * time.Hour)
+	hold := make(chan struct{})
+	fd.mu.Lock()
+	fd.tokenHold, fd.tokenSeen = hold, make(chan struct{}, 4)
+	seen := fd.tokenSeen
+	fd.mu.Unlock()
+	done := make(chan struct{})
+	go func() { _, _ = old.ensure(context.Background()); close(done) }()
+	<-seen
+	// meanwhile another login replaces it (its own request is held back too, so release in a goroutine)
+	go func() {
+		<-seen
+		close(hold)
+	}()
+	if _, err := m.dreameLogin(nil); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if m.h.account() == old {
+		t.Fatal("the account was not replaced")
+	}
+	raw, _ := os.ReadFile(filepath.Join(m.dir, accountFile))
+	var st dreameState
+	_ = json.Unmarshal(raw, &st)
+	if st.Refresh != m.h.account().state().Refresh {
+		t.Errorf("file %q, account %q", st.Refresh, m.h.account().state().Refresh)
+	}
+}
+
+// Vacuums that the signed-in account does not have say so and are looked for only rarely.
+func TestDreameVacuumOfAnotherAccountReportsAndThrottles(t *testing.T) {
+	fd := newFakeDreame(t)
+	m := dreameRig(t, fd)
+	m.addDreame(fdCloudDID)
+	m.roundAll()
+	// the account now lists other vacuums only
+	fd.mu.Lock()
+	fd.records = fd.records[1:2]
+	fd.mu.Unlock()
+	res, err := m.dreameLogin(nil) // no known vacuum in it: not adopted, but warned about
+	if err != nil || mustJSON(res["orphans"]) != `["Flur"]` || mustJSON(res["reconnected"]) != `[]` {
+		t.Fatalf("%v %v", res, err)
+	}
+	if _, err := m.act("add_cloud", map[string]any{"session": res["session"], "did": "5550001"}); err != nil {
+		t.Fatal(err)
+	}
+	// after a restart the old vacuum is asked for in the new account
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := newFakeSink()
+	h2 := &handler{manual: true, dataDir: m.dir, locale: "de", dreame: fd.cloud()}
+	if err := h2.start(ctx, out, cfgJSON(map[string]any{})); err != nil {
+		t.Fatal(err)
+	}
+	r := h2.runnerFor(fdExt)
+	r.round(ctx)
+	st := out.state(fdExt + "-battery")
+	if st.avail != pluginsdk.Unavailable || !strings.Contains(st.reason, "nicht mehr im Dreamehome-Konto") {
+		t.Fatalf("%+v", st)
+	}
+	lists := len(fd.callsTo("/listV2"))
+	r.round(ctx)
+	r.round(ctx)
+	if len(fd.callsTo("/listV2")) != lists {
+		t.Error("the runner keeps asking the cloud")
+	}
+	m = &multi{t: t, h: h2, out: out, dir: m.dir, ctx: ctx}
+	var found bool
+	for _, it := range m.listed() {
+		if it["did"] == fdExt {
+			found = it["not_in_account"] == true
+		}
+	}
+	if !found {
+		t.Error("the list does not say the vacuum is not in the account")
+	}
+}

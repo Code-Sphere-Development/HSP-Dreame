@@ -104,5 +104,9 @@
   "dreame.err.cloud_unreachable.xiaomi": "The Xiaomi cloud cannot be reached{detail}. Steps 1-4: login page, sign-in, confirmation, device list; dns = name not resolved, connect = no connection, tls = certificate error, timeout = timed out, http = error status of the server.",
   "dreame.err.cloud_unreachable.dreamehome": "The Dreame cloud cannot be reached{detail}. Steps 1-3: sign-in, device list, command; dns = name not resolved, connect = no connection, tls = certificate error, timeout = timed out, http = error status of the server.",
   "dreame.err.cloud_unexpected.xiaomi": "The Xiaomi cloud answered unexpectedly ({detail}).",
-  "dreame.err.cloud_unexpected.dreamehome": "The Dreame cloud answered unexpectedly ({detail})."
+  "dreame.err.cloud_unexpected.dreamehome": "The Dreame cloud answered unexpectedly ({detail}).",
+  "dreame.ui.not_in_account": "not in this Dreamehome account",
+  "dreame.ui.save_error": "sign-in could not be saved",
+  "dreame.add.reconnected": "Connected: {names}. These vacuums were already set up and continue with the new sign-in; nothing has to be removed.",
+  "dreame.add.account_switch": "Warning: {names} does not belong to this Dreamehome account and cannot run with this sign-in. Signing in with another account replaces the stored sign-in; such vacuums report \"not in the account any more\" until they are removed or you sign in again with the matching account."
 }

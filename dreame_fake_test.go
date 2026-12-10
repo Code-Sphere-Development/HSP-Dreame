@@ -35,24 +35,27 @@ type fakeDreame struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu         sync.Mutex
-	now        time.Time // the fake clock of the client
-	expiresIn  int
-	seq        int
-	access     string // the access token the server accepts
-	refresh    string // the refresh token the server accepts
-	records    []map[string]any
-	props      map[propRef]any
-	calls      []dreameCall
-	grants     []string // grant types seen at the token endpoint
-	rejectRef  bool     // the refresh grant is refused (400)
-	forceAuth  int      // answer this many authenticated requests with 401 {"code":401}
-	forceAuth2 bool     // answer authenticated requests with 401 {"code":10001} (a session the cloud killed)
-	status     int      // answer authenticated requests with this HTTP status (0: normal)
-	badSign    int      // signature failures seen
-	hang       bool     // authenticated requests are never answered
-	block      chan struct{}
-	cmdFails   int // sendCommand without data.result (offline) this many times
+	mu          sync.Mutex
+	now         time.Time // the fake clock of the client
+	expiresIn   int
+	seq         int
+	access      string // the access token the server accepts
+	refresh     string // the refresh token the server accepts
+	records     []map[string]any
+	props       map[propRef]any
+	calls       []dreameCall
+	grants      []string      // grant types seen at the token endpoint
+	rejectRef   bool          // the refresh grant is refused (400)
+	forceAuth   int           // answer this many authenticated requests with 401 {"code":401}
+	forceAuth2  bool          // answer authenticated requests with 401 {"code":10001} (a session the cloud killed)
+	status      int           // answer authenticated requests with this HTTP status (0: normal)
+	badSign     int           // signature failures seen
+	hang        bool          // authenticated requests are never answered
+	tokenHold   chan struct{} // the token endpoint answers only after this is closed
+	tokenSeen   chan struct{} // gets a value when a token request arrived (with tokenHold)
+	tokenStatus int           // the token endpoint answers with this status
+	block       chan struct{}
+	cmdFails    int // sendCommand without data.result (offline) this many times
 }
 
 func newFakeDreame(t *testing.T) *fakeDreame {
@@ -148,6 +151,20 @@ func (f *fakeDreame) serve(w http.ResponseWriter, r *http.Request) {
 		f.t.Errorf("fake dreame: bad base headers on %s: %v", r.URL.Path, r.Header)
 	}
 	if r.URL.Path == "/dreame-auth/oauth/token" {
+		f.mu.Lock()
+		hold, seen, ts := f.tokenHold, f.tokenSeen, f.tokenStatus
+		f.mu.Unlock()
+		if ts != 0 {
+			w.WriteHeader(ts)
+			return
+		}
+		if hold != nil { // the answer waits until the test lets it go
+			seen <- struct{}{}
+			select {
+			case <-hold:
+			case <-f.block:
+			}
+		}
 		f.token(w, string(raw))
 		return
 	}

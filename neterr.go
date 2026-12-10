@@ -13,7 +13,8 @@ import (
 // unreachableError: a cloud (Xiaomi or Dreame) could not be reached: network
 // error, read error, timeout or HTTP 5xx. Step is the step of the cloud
 // exchange (1 = login/token, 2 = ..., see the clients), Kind the class of the
-// failure: "dns", "connect", "tls", "timeout" or "http <status>". It never
+// failure: "dns", "connect", "tls", "timeout", "canceled" (the caller gave
+// up) or "http <status>". It never
 // carries the URL, query, body or a token (they could contain secrets): only
 // these two small values.
 type unreachableError struct {
@@ -65,6 +66,8 @@ func netKind(err error) string {
 		errors.As(err, &recHdr), errors.As(err, &alert),
 		strings.Contains(err.Error(), "tls:"):
 		return "tls"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
 		return "timeout"
 	case errors.As(err, &op):

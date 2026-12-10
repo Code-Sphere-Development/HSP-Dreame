@@ -78,6 +78,10 @@ const (
 	dreameTimeout = 15 * time.Second                           // one HTTP request (Tasshack: 6 s per attempt, 10 s for the login)
 	// dreameRenewBefore: a token with this much or less left is renewed (protocol.py _refresh_expired_key).
 	dreameRenewBefore = 600 * time.Second
+	// dreameRefreshBackoff: after a refresh failed for lack of a network the
+	// next ones (of the other vacuums of the account) fail at once with the
+	// same error for this long, instead of each trying the network.
+	dreameRefreshBackoff = 20 * time.Second
 	// cloudMinPoll: polling a cloud vacuum not more often than this. Tasshack
 	// asks every 5-10 s but is helped by a push channel (MQTT) this plugin does
 	// not have; 15 s keeps the load on the cloud (rate limits) low.
@@ -171,8 +175,13 @@ type dreameAccount struct {
 	access     string
 	expires    time.Time
 	authFailed bool
-	save       func(dreameState) error // persists the state (nil: not adopted yet)
-	saveErr    bool                    // the last save failed (one warning per change)
+	save       func(dreameState) error // persists the state (nil: not adopted yet, or retired)
+	saveErr    bool                    // the last save failed
+	warn       func(string)            // tells the log (never a secret); may be nil
+	saveMu     sync.Mutex              // a save and disarm exclude each other
+
+	refreshFailAt  time.Time // the last refresh that failed for lack of a network
+	refreshFailErr error
 
 	msgID atomic.Int64
 }
@@ -351,15 +360,52 @@ func (a *dreameAccount) tokenRequest(ctx context.Context, form string) error {
 			*f.dst = f.src
 		}
 	}
-	st, save := a.st, a.save
 	a.mu.Unlock()
-	if save != nil {
-		err := save(st)
-		a.mu.Lock()
-		a.saveErr = err != nil
-		a.mu.Unlock()
-	}
+	a.persist()
 	return nil
+}
+
+// persist writes the state with the account's save function, unless the
+// account has been retired (disarm). A failure is remembered and told to the
+// log once per change; the error text of the file system is not passed on
+// (it names the path, never a token).
+func (a *dreameAccount) persist() {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	a.mu.Lock()
+	st, save, warn, was := a.st, a.save, a.warn, a.saveErr
+	a.mu.Unlock()
+	if save == nil {
+		return
+	}
+	failed := save(st) != nil
+	a.mu.Lock()
+	a.saveErr = failed
+	a.mu.Unlock()
+	if failed != was && warn != nil {
+		if failed {
+			warn("the Dreamehome sign-in could not be saved; after a restart it has to be repeated")
+		} else {
+			warn("the Dreamehome sign-in is saved again")
+		}
+	}
+}
+
+// disarm retires the account: it never writes dreamehome.json again, not even
+// a refresh that is still running. Returns after a save in flight has ended.
+func (a *dreameAccount) disarm() {
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	a.mu.Lock()
+	a.save = nil
+	a.mu.Unlock()
+}
+
+// saveFailed says whether the last attempt to store the sign-in failed.
+func (a *dreameAccount) saveFailed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.saveErr
 }
 
 // login signs in with the credentials; the password only goes into the request.
@@ -383,11 +429,36 @@ func (a *dreameAccount) refreshLocked(ctx context.Context) error {
 		a.markFailed()
 		return errReauth
 	}
+	a.mu.Lock()
+	failAt, failErr := a.refreshFailAt, a.refreshFailErr
+	a.mu.Unlock()
+	if failErr != nil && a.c.now().Sub(failAt) < dreameRefreshBackoff {
+		return failErr
+	}
+	// A renewal is not abandoned because the caller (a poll, a command) gave up:
+	// the answer carries a rotated refresh token that must not get lost. It has
+	// its own deadline.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dreameTimeout)
+	defer cancel()
+	// The refresh token goes through pyQuote (urllib quote, safe=''), Tasshack's
+	// quote for the user name. Tasshack puts the token into the form raw; the
+	// two are the same for the URL-safe tokens the cloud issues, and the quoted
+	// form stays correct for a token with a character such as '&' or '+'.
 	err := a.tokenRequest(ctx, "grant_type=refresh_token&scope=all&platform=ANDROID&type=account&refresh_token="+pyQuote(st.Refresh))
 	var lf *loginFailedError
-	if errors.As(err, &lf) {
+	var un *unreachableError
+	switch {
+	case errors.As(err, &lf):
 		a.markFailed()
 		return errReauth
+	case errors.As(err, &un):
+		a.mu.Lock()
+		a.refreshFailAt, a.refreshFailErr = a.c.now(), err
+		a.mu.Unlock()
+	case err == nil:
+		a.mu.Lock()
+		a.refreshFailErr = nil
+		a.mu.Unlock()
 	}
 	return err
 }

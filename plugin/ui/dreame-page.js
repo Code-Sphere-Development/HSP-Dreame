@@ -212,7 +212,8 @@ class DreamePage extends HTMLElement {
     const rows = list.map((v) => {
       const online = v.online === null || v.online === undefined ? tr('dreame.ui.online.unknown') : tr(v.online ? 'dreame.ui.online.yes' : 'dreame.ui.online.no');
       const cloud = v.kind === 'dreamehome';
-      const status = [online, v.needs_login ? tr('dreame.ui.needs_login') : '', v.shadowed ? tr('dreame.ui.shadowed') : ''].filter(Boolean).join(' · ');
+      const status = [online, v.needs_login ? tr('dreame.ui.needs_login') : '', v.not_in_account ? tr('dreame.ui.not_in_account') : '',
+        v.save_error ? tr('dreame.ui.save_error') : '', v.shadowed ? tr('dreame.ui.shadowed') : ''].filter(Boolean).join(' · ');
       const kind = el('span', { className: cloud ? 'badge cloud' : 'badge', textContent: cloud ? tr('dreame.ui.kind.dreamehome') : tr('dreame.ui.kind.local') });
       const stored = cloud ? tr('dreame.ui.account_saved') : tr('dreame.ui.token_set');
       return el('tr', {}, el('td', { textContent: v.name }), el('td', { textContent: v.model || '' }), el('td', {}, kind), el('td', { textContent: v.host || '–' }),
@@ -404,6 +405,12 @@ class DreameAddPage extends HTMLElement {
       }
       kids.push(note);
     } else if (r) {
+      if (r.reconnected && r.reconnected.length > 0) {
+        kids.push(el('p', { className: 'ok', role: 'status', textContent: tr('dreame.add.reconnected', { names: r.reconnected.join(', ') }) }));
+      }
+      if (r.orphans && r.orphans.length > 0) {
+        kids.push(el('p', { className: 'notice', role: 'alert', textContent: tr('dreame.add.account_switch', { names: r.orphans.join(', ') }) }));
+      }
       if (r.vacuums.length === 0) kids.push(el('p', { className: 'meta', textContent: tr('dreame.add.cloud_empty') }));
       else {
         kids.push(el('h3', { textContent: tr('dreame.add.cloud_list') }));
@@ -437,7 +444,10 @@ class DreameAddPage extends HTMLElement {
       const res = await call('cloud_login', { provider, username: c.username.trim(), password: c.password, region: c.region });
       c.password = ''; // the password is not kept in the page either
       if (res.status === 'verification_required') this.cloudResult = { verification: res.url || '' };
-      else this.cloudResult = { session: res.session, vacuums: res.vacuums || [], dreamehome: provider === 'dreamehome' };
+      else {
+        this.cloudResult = { session: res.session, vacuums: res.vacuums || [], dreamehome: provider === 'dreamehome',
+          reconnected: res.reconnected || [], orphans: res.orphans || [] };
+      }
     } catch (e) {
       c.password = '';
       this.message = { kind: 'error', text: errorText(e, provider) };

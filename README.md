@@ -125,6 +125,13 @@ Heimnetz des Plugins, wohl aber das Internet. Die Funktionen sind dieselben wie 
   fragt dann nicht weiter nach (kein Dauerfeuer auf den Anmeldeserver), bis man sich über „Gerät hinzufügen“ erneut anmeldet und den
   Roboter wieder hinzufügt. Das gilt auch nach einem Neustart: aus dem gespeicherten Modell werden die Funktionen trotzdem als „nicht
   verfügbar“ gemeldet, statt alte Werte stehen zu lassen.
+- **Erneut anmelden:** Meldet man sich mit dem Konto an, zu dem schon eingerichtete Dreamehome-Roboter gehören, übernimmt das Plugin die
+  neue Anmeldung sofort; die Roboter verbinden sich ohne Neustart und ohne Entfernen wieder (Verlauf und Bindungen im Kern bleiben). Gehören
+  gespeicherte Roboter nicht zum neuen Konto, warnt die Seite; sie melden „nicht mehr im Dreamehome-Konto“ und fragen nur alle 10 Minuten nach.
+  Bei abgelaufener Anmeldung meldet jeder Roboter das einmal und bleibt dann still (keine Anfragen, keine wiederholten Meldungen), bis eine neue
+  Anmeldung da ist. Kann die Anmeldung nicht gespeichert werden, steht das im Log und in der Übersicht („Anmeldung konnte nicht gespeichert
+  werden“). Eine Erneuerung des Tokens läuft auch dann zu Ende, wenn die Abfrage, die sie ausgelöst hat, abgebrochen wurde; schlägt sie am
+  Netz fehl, versuchen es die anderen Roboter des Kontos 20 Sekunden lang nicht erneut.
 - **Abfrageintervall:** für Cloud-Roboter mindestens 15 Sekunden, auch wenn `poll_seconds` kleiner ist. Die Integration von Tasshack fragt
   alle 5–10 Sekunden, bekommt Änderungen aber zusätzlich per MQTT-Push; den hat dieses Plugin nicht. Befehle gehen sofort raus und stoßen
   eine Abfrage an. Lesende Anfragen werden nach einem Netzwerkfehler, 429, 502, 503 oder 504 einmal wiederholt, Befehle (`action`,

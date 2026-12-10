@@ -221,6 +221,7 @@ func (h *handler) startLocked(key string, w wanted) {
 			return nil
 		}
 		r.hintExt, r.hintMod = cloudPrefix+w.cloudDID, w.model
+		r.account = h.account
 	} else {
 		mk := h.clientFactory(w.cfg, w.want)
 		r = newRunner(w.cfg, w.want, h.locale, h.out, func(host string) link { return mk(host) }, prev)
@@ -249,9 +250,22 @@ func (h *handler) newAccount(st dreameState) *dreameAccount {
 		c = newDreameCloud()
 	}
 	a := newDreameAccount(c, st)
-	dir := h.dataDir
-	a.save = func(s dreameState) error { return (accountStore{dir}).save(s) }
+	h.arm(a)
 	return a
+}
+
+// arm lets the account persist itself into the data directory and tell the log
+// when that fails.
+func (h *handler) arm(a *dreameAccount) {
+	dir := h.dataDir
+	a.mu.Lock()
+	a.save = func(s dreameState) error { return (accountStore{dir}).save(s) }
+	a.warn = func(msg string) {
+		if h.out != nil {
+			h.out.Logf("warn", "Dreame plugin: %s", msg)
+		}
+	}
+	a.mu.Unlock()
 }
 
 // account is the current Dreamehome account (nil if none is signed in).

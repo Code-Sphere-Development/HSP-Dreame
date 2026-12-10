@@ -124,6 +124,10 @@ func (h *handler) list() map[string]any {
 			it["kind"], it["token_set"] = sourceDreamehome, false
 			it["account_ok"] = acct != nil && !acct.needsLogin()
 			it["needs_login"] = !it["account_ok"].(bool)
+			it["save_error"] = acct != nil && acct.saveFailed()
+			if r := slots[e.DID]; r != nil {
+				it["not_in_account"] = r.status()["state_kind"] == "device_gone"
+			}
 		}
 		if slots[e.DID] == nil {
 			it["shadowed"] = true
@@ -196,7 +200,9 @@ func (h *handler) dropAccountIfUnusedLocked() {
 			return
 		}
 	}
-	h.acct.Store(nil)
+	if a := h.acct.Swap(nil); a != nil {
+		a.disarm() // a refresh still running must not write the file again
+	}
 	if err := (accountStore{h.dataDir}).remove(); err != nil {
 		h.out.Logf("warn", "removing the saved Dreamehome sign-in failed: %v", err)
 	}

@@ -94,9 +94,11 @@ type runner struct {
 	moved    func(did uint32, host string)                        // tells where a device now lives
 	lastFind time.Time
 	cli      link
-	prevID   string
+	prevID   string // device reported before a configuration change; removed if another vacuum answers now
 	hintExt  string // cloud vacuums: the external ID and model stored with the vacuum, to report it unavailable even if the cloud cannot be asked
-	hintMod  string // device reported before a configuration change; removed if another vacuum answers now
+	hintMod  string
+	account  func() *dreameAccount // cloud vacuums: the current Dreamehome account
+	quiet    quietState            // cloud vacuums: no polling while the account cannot work (guarded by mu)
 
 	refresh chan struct{} // asks the loop to poll now
 
@@ -113,6 +115,38 @@ type runner struct {
 	kind      string // outcome class of the last round, for one warning per change
 	lastErr   string
 	lastOK    time.Time
+}
+
+// quietState: after a failure only a new login (or time) can fix, a cloud
+// vacuum stays silent: no requests, no repeated reports.
+type quietState struct {
+	on    bool
+	acct  *dreameAccount // the account that failed (nil: there was none)
+	until time.Time      // zero: until the account changes
+}
+
+// quietNow says whether the round is skipped: the quiet period is on, the
+// account is still the one that failed and, if it has a deadline, that is not
+// over. A different account (a new login) ends it at once.
+func (r *runner) quietNow() bool {
+	if r.account == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.quiet.on {
+		return false
+	}
+	cur := r.account()
+	if cur != r.quiet.acct || (cur != nil && !cur.needsLogin() && r.quiet.until.IsZero()) {
+		r.quiet = quietState{}
+		return false
+	}
+	if !r.quiet.until.IsZero() && !time.Now().Before(r.quiet.until) {
+		r.quiet = quietState{}
+		return false
+	}
+	return true
 }
 
 func newRunner(cfg config, wantID uint32, locale string, out sink, mk func(host string) link, prevID string) *runner {
@@ -155,7 +189,7 @@ func classify(err error) (kind, reason string) {
 func (r *runner) connect(ctx context.Context) error {
 	info, ext, err := r.cli.identify(ctx)
 	if err != nil {
-		if errors.Is(err, errReauth) && r.hintMod != "" {
+		if (errors.Is(err, errReauth) || errors.Is(err, errDeviceGone)) && r.hintMod != "" {
 			// The cloud cannot be asked, but the vacuum is known from an earlier
 			// run: report its functions (as unavailable, by the caller) so the
 			// core does not keep showing old values.
@@ -208,6 +242,9 @@ func (r *runner) announce(info deviceInfo, ext string, connected bool) error {
 
 // round connects if needed and polls once, reporting what changed.
 func (r *runner) round(ctx context.Context) {
+	if r.quietNow() {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, roundTimeout)
 	defer cancel()
 	err := r.poll(ctx)
@@ -223,8 +260,16 @@ func (r *runner) round(ctx context.Context) {
 		_, reason := classify(err)
 		switch {
 		case errors.Is(err, errReauth):
-			// The cloud sign-in is gone: nothing but a new login helps, so do not wait for a second failure.
+			// The cloud sign-in is gone: nothing but a new login helps, so do not
+			// wait for a second failure; report once and stay quiet until the
+			// account changes.
 			r.markUnavailable(reason)
+			r.goQuiet(0)
+		case errors.Is(err, errDeviceGone):
+			// The account does not have this vacuum (another account was signed in):
+			// say so and look again only rarely (or at once after a new login).
+			r.markUnavailable(reason)
+			r.goQuiet(deviceGoneRecheck)
 		case r.wantID != 0 && (errors.Is(err, errDeviceChanged) || (fails >= failuresBeforeUnavailable && unreachableKind(err))):
 			// A vacuum added by ID: its address may have changed (DHCP), or
 			// another device has it now. Look it up by ID.
@@ -247,6 +292,23 @@ func (r *runner) round(ctx context.Context) {
 	}
 	r.mu.Lock()
 	r.fails = 0
+	r.mu.Unlock()
+}
+
+// deviceGoneRecheck: how often a vacuum that the account does not list is looked for again.
+const deviceGoneRecheck = 10 * time.Minute
+
+func (r *runner) goQuiet(d time.Duration) {
+	if r.account == nil {
+		return
+	}
+	var until time.Time
+	if d > 0 {
+		until = time.Now().Add(d)
+	}
+	acct := r.account()
+	r.mu.Lock()
+	r.quiet = quietState{on: true, acct: acct, until: until}
 	r.mu.Unlock()
 }
 
@@ -433,7 +495,7 @@ func (r *runner) run(ctx context.Context, every time.Duration) {
 func (r *runner) status() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := map[string]any{"configured": true, "connected": r.connected && r.kind == "ok", "last_error": r.lastErr}
+	out := map[string]any{"configured": true, "connected": r.connected && r.kind == "ok", "last_error": r.lastErr, "state_kind": r.kind}
 	if r.connected {
 		out["device_id"] = r.extID
 		out["model"] = r.info.Model

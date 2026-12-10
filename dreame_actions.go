@@ -59,18 +59,84 @@ func (h *handler) dreameLogin(ctx context.Context, user, password, region string
 	}
 	h.mu.Lock()
 	have := map[string]bool{}
+	var matched, orphans []string // stored Dreamehome vacuums that the account has / has not
 	for _, e := range h.entries {
-		if e.cloud() {
-			have[e.CloudDID] = true
+		if !e.cloud() {
+			continue
+		}
+		have[e.CloudDID] = true
+		if _, ok := byDID[e.CloudDID]; ok {
+			matched = append(matched, e.Name)
+		} else {
+			orphans = append(orphans, e.Name)
 		}
 	}
+	var prev *dreameAccount
+	adopted := false
+	if len(matched) > 0 {
+		// The same vacuums as before: this is the sign-in they are waiting for. Take
+		// it over now, so they reconnect without being removed (which would
+		// lose the device's history and bindings in the core).
+		var err error
+		if prev, err = h.adoptLocked(a); err != nil {
+			h.mu.Unlock()
+			return nil, pluginsdk.Errorf("storage_error", "the sign-in could not be saved")
+		}
+		h.finishAdoptLocked(a, prev)
+		adopted = true
+	}
 	h.mu.Unlock()
+	sort.Strings(matched)
+	sort.Strings(orphans)
 	list := []map[string]any{}
 	for _, d := range vacs {
 		list = append(list, map[string]any{"did": d.DID, "name": d.Name, "model": d.Model, "ip": "",
 			"has_token": true, "known": have[d.DID]})
 	}
-	return json.Marshal(map[string]any{"status": "ok", "session": id, "vacuums": list})
+	out := map[string]any{"status": "ok", "session": id, "vacuums": list, "reconnected": []string{}, "orphans": []string{}}
+	if adopted {
+		out["reconnected"] = matched
+	}
+	if len(orphans) > 0 {
+		// Vacuums of another account stay in the list; they cannot run with this sign-in.
+		out["orphans"] = orphans
+	}
+	return json.Marshal(out)
+}
+
+// adoptLocked stores a's sign-in and makes it the account (h.mu is held). The
+// replaced account is retired by finishAdoptLocked once everything else
+// succeeded; abortAdoptLocked undoes this step.
+func (h *handler) adoptLocked(a *dreameAccount) (*dreameAccount, error) {
+	h.arm(a)
+	if err := (accountStore{h.dataDir}).save(a.state()); err != nil {
+		a.disarm()
+		return nil, err
+	}
+	return h.acct.Swap(a), nil
+}
+
+func (h *handler) finishAdoptLocked(a, prev *dreameAccount) {
+	if prev != nil && prev != a {
+		prev.disarm() // after this the old account never writes dreamehome.json
+		_ = (accountStore{h.dataDir}).save(a.state())
+	}
+	for _, s := range h.slots { // runners that waited for a sign-in connect now
+		s.r.poke()
+	}
+}
+
+func (h *handler) abortAdoptLocked(a, prev *dreameAccount) {
+	if prev == a {
+		return
+	}
+	a.disarm()
+	h.acct.Store(prev)
+	if prev == nil {
+		_ = (accountStore{h.dataDir}).remove()
+	} else {
+		_ = (accountStore{h.dataDir}).save(prev.state())
+	}
 }
 
 func (h *handler) keepDreameSession(a *dreameAccount, devs map[string]dreameDevice) (string, error) {
@@ -106,21 +172,16 @@ func (h *handler) dreameAdd(s *cloudSession, cloudDID, name string) (json.RawMes
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.dataDir == "" {
+	dir := h.dataDir
+	if dir == "" {
 		return nil, pluginsdk.Errorf("no_storage", "the plugin has no data directory")
 	}
 	// The sign-in is stored first: without it the vacuum could not run after a restart.
-	prevAcct := h.acct.Load()
 	a := s.acct
-	dir := h.dataDir
-	a.mu.Lock()
-	a.save = func(st dreameState) error { return (accountStore{dir}).save(st) }
-	st := a.st
-	a.mu.Unlock()
-	if err := (accountStore{dir}).save(st); err != nil {
+	prevAcct, err := h.adoptLocked(a)
+	if err != nil {
 		return nil, pluginsdk.Errorf("storage_error", "the sign-in could not be saved")
 	}
-	h.acct.Store(a)
 	old := append([]vacuumEntry(nil), h.entries...)
 	replaced := false
 	for i := range h.entries {
@@ -133,14 +194,10 @@ func (h *handler) dreameAdd(s *cloudSession, cloudDID, name string) (json.RawMes
 	}
 	if err := (store{dir}).save(h.entries); err != nil {
 		h.entries = old
-		h.acct.Store(prevAcct)
-		if prevAcct == nil {
-			_ = (accountStore{dir}).remove()
-		} else {
-			_ = (accountStore{dir}).save(prevAcct.state())
-		}
+		h.abortAdoptLocked(a, prevAcct)
 		return nil, pluginsdk.Errorf("storage_error", "the vacuum could not be saved")
 	}
+	h.finishAdoptLocked(a, prevAcct)
 	h.rebuildLocked()
 	return json.Marshal(map[string]any{"did": e.DID, "name": e.Name, "host": "", "model": e.Model})
 }

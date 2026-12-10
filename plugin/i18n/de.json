@@ -104,5 +104,9 @@
   "dreame.err.cloud_unreachable.xiaomi": "Die Xiaomi-Cloud ist nicht erreichbar{detail}. Schritt 1–4: Anmeldeseite, Anmeldung, Bestätigung, Geräteliste; dns = Name nicht auflösbar, connect = keine Verbindung, tls = Zertifikatsfehler, timeout = Zeitüberschreitung, http = Fehlerstatus des Servers.",
   "dreame.err.cloud_unreachable.dreamehome": "Die Dreame-Cloud ist nicht erreichbar{detail}. Schritt 1–3: Anmeldung, Geräteliste, Befehl; dns = Name nicht auflösbar, connect = keine Verbindung, tls = Zertifikatsfehler, timeout = Zeitüberschreitung, http = Fehlerstatus des Servers.",
   "dreame.err.cloud_unexpected.xiaomi": "Die Xiaomi-Cloud hat unerwartet geantwortet ({detail}).",
-  "dreame.err.cloud_unexpected.dreamehome": "Die Dreame-Cloud hat unerwartet geantwortet ({detail})."
+  "dreame.err.cloud_unexpected.dreamehome": "Die Dreame-Cloud hat unerwartet geantwortet ({detail}).",
+  "dreame.ui.not_in_account": "nicht in diesem Dreamehome-Konto",
+  "dreame.ui.save_error": "Anmeldung konnte nicht gespeichert werden",
+  "dreame.add.reconnected": "Verbunden: {names}. Diese Saugroboter sind schon eingerichtet und laufen mit der neuen Anmeldung weiter, nichts muss entfernt werden.",
+  "dreame.add.account_switch": "Achtung: {names} gehört nicht zu diesem Dreamehome-Konto und kann mit dieser Anmeldung nicht laufen. Wer sich mit einem anderen Konto anmeldet, ersetzt die gespeicherte Anmeldung; solche Saugroboter melden „nicht mehr im Konto“, bis man sie entfernt oder sich wieder mit dem passenden Konto anmeldet."
 }
