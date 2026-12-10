@@ -121,6 +121,7 @@ type runner struct {
 	pr        *probeResult      // what the detection found (nil: none, the model table alone)
 	extra     map[propRef]bool  // properties a command asked to read again with the next poll
 	needProbe bool              // the detection failed or was not conclusive: try again later
+	probeTry  int               // failed attempts in a row (for the back-off)
 	probeAt   time.Time
 	forceNext bool      // the next connect repeats the detection from scratch (the page's "detect again")
 	vals      values    // the last values read (and the virtual ones derived from them)
@@ -220,6 +221,11 @@ func (r *runner) connect(ctx context.Context) error {
 	r.mu.Unlock()
 	// A failed detection does not keep the vacuum from being reported: the
 	// model table, or what an earlier detection found, is used until it works.
+	if force { // "detect again": the stored result is deleted, not just ignored
+		if err := r.probes.forget(ext); err != nil {
+			r.out.Logf("warn", "the stored detection could not be removed: %v", err)
+		}
+	}
 	pr := r.detect(ctx, info, ext, force)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -227,8 +233,16 @@ func (r *runner) connect(ctx context.Context) error {
 	return r.announce(info, ext, true, pr)
 }
 
-// redetectEvery is how often a failed or inconclusive detection is tried again.
-const redetectEvery = time.Minute
+// redetectDelay is how long to wait before a failed or inconclusive detection
+// is tried again, by the number of attempts in a row: 1 min, 5 min, 30 min, then
+// every 6 hours (a base station that stays away must not be asked every minute).
+func redetectDelay(tries int) time.Duration {
+	steps := []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 6 * time.Hour}
+	if tries < 1 {
+		tries = 1
+	}
+	return steps[min(tries, len(steps))-1]
+}
 
 // redetect makes the vacuum connect again and detect its functions from
 // scratch (the plugin page's button).
@@ -263,8 +277,9 @@ func (r *runner) detect(ctx context.Context, info deviceInfo, ext string, force 
 	prev := r.probes.loadAny(ext, info.Model)
 	p, conclusive, err := runProbe(ctx, r.cli, info.Model, info.FW)
 	if err != nil || p == nil {
-		r.setNeedProbe(true)
-		r.out.Logf("warn", "the detection of the vacuum's functions did not work: the model table and the last detection are used")
+		if r.setNeedProbe(true) {
+			r.out.Logf("warn", "the detection of the vacuum's functions did not work: the model table and the last detection are used")
+		}
 		return prev
 	}
 	merged := p
@@ -272,8 +287,9 @@ func (r *runner) detect(ctx context.Context, info deviceInfo, ext string, force 
 		merged = mergeProbe(prev, p)
 	}
 	if !conclusive {
-		r.setNeedProbe(true)
-		r.out.Logf("info", "the detection was not conclusive for every property; it is repeated later")
+		if r.setNeedProbe(true) {
+			r.out.Logf("info", "the detection was not conclusive for every property; it is repeated later")
+		}
 		return merged
 	}
 	r.setNeedProbe(false)
@@ -284,10 +300,18 @@ func (r *runner) detect(ctx context.Context, info deviceInfo, ext string, force 
 	return merged
 }
 
-func (r *runner) setNeedProbe(b bool) {
+// setNeedProbe records whether the detection has to be repeated; it counts the
+// attempts in a row and reports whether this is the first (log only then).
+func (r *runner) setNeedProbe(b bool) (first bool) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.needProbe = b
-	r.mu.Unlock()
+	if !b {
+		r.probeTry = 0
+		return false
+	}
+	r.probeTry++
+	return r.probeTry == 1
 }
 
 // announce reports the device with the functions of its model; connected says
@@ -358,6 +382,9 @@ func (r *runner) announce(info deviceInfo, ext string, connected bool, pr *probe
 	r.specs, r.order, r.sent = byID, order, map[string]string{}
 	r.pr = pr
 	r.fastList, r.slowList, r.vals, r.lastSlow, r.extra = fast, slowOnly, values{}, time.Time{}, map[propRef]bool{}
+	if tableLifting(info.Model, info.FW) {
+		r.vals[vLiftTable] = propValue{value: true}
+	}
 	r.mu.Unlock()
 	if connected && !prof.known {
 		r.out.Logf("info", "model %q is not in the mapping table: only the basic functions are offered", info.Model)
@@ -537,7 +564,7 @@ func (r *runner) poll(ctx context.Context) error {
 		}
 	}
 	r.extra = map[propRef]bool{}
-	again := r.needProbe && time.Since(r.probeAt) >= redetectEvery
+	again := r.needProbe && time.Since(r.probeAt) >= redetectDelay(r.probeTry)
 	info, ext := r.info, r.extID
 	r.mu.Unlock()
 	if again {

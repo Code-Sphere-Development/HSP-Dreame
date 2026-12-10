@@ -25,6 +25,10 @@ var (
 	vDndOn, vDndStart, vDndEnd       = propRef{-2, 1}, propRef{-2, 2}, propRef{-2, 3} // from 5/4 (the task list) or 5/1..5/3
 	vOffOn, vOffStart, vOffEnd       = propRef{-3, 1}, propRef{-3, 2}, propRef{-3, 3} // from 3/3
 	vPackMode, vPackSelf, vPackWater = propRef{-4, 1}, propRef{-4, 2}, propRef{-4, 3} // from 4/23
+	// The layout of 4/23 (two mode bits, "lifting"): vLiftTable is set by the
+	// runner if Tasshack's model table says so; vLift holds the last layout
+	// decided from the device (15/3) and is kept when a later read fails.
+	vLiftTable, vLift = propRef{-5, 1}, propRef{-5, 2}
 )
 
 // autoKeys are the keys of the settings list (4/50, DreameVacuumAutoSwitchProperty)
@@ -48,8 +52,17 @@ var settingsRef = propRef{4, 50}
 // auto-empty (liftingOf).
 func derive(vals values) {
 	for k := range vals {
-		if k.siid < 0 {
+		if k.siid < 0 && k.siid != vLift.siid {
 			delete(vals, k)
+		}
+	}
+	// The layout of the packed value is decided once from the table, else from
+	// the first valid reading of 15/3, and then kept.
+	if t := vals[vLiftTable]; t.value == true {
+		vals[vLift] = propValue{value: true}
+	} else if vals[propRef{4, 25}].ok() {
+		if c, ok := codeOf(vals, propRef{15, 3}); ok {
+			vals[vLift] = propValue{value: c != 3}
 		}
 	}
 	// The settings list.
@@ -107,9 +120,11 @@ func derive(vals values) {
 		}
 	}
 	// The packed cleaning mode 4/23.
-	if f, ok := vals[propRef{4, 23}].num(); ok {
-		m, s, w := splitGroup(int(f), liftingOf(vals))
-		vals[vPackMode], vals[vPackSelf], vals[vPackWater] = propValue{value: float64(m)}, propValue{value: float64(s)}, propValue{value: float64(w)}
+	if lift, known := liftingOf(vals); known {
+		if f, ok := vals[propRef{4, 23}].num(); ok {
+			m, s, w := splitGroup(int(f), lift)
+			vals[vPackMode], vals[vPackSelf], vals[vPackWater] = propValue{value: float64(m)}, propValue{value: float64(s)}, propValue{value: float64(w)}
+		}
 	}
 }
 
@@ -124,15 +139,13 @@ func autoRef0(key string) propRef {
 	return propRef{-1, 1000}
 }
 
-// liftingOf says whether the packed value uses two bits for the mode: a base
-// with self-wash (4/25) and an auto-empty base (15/3 that is not "never" = 3);
-// Tasshack: mop_pad_lifting = ... or (self_wash_base and auto_empty_base).
-func liftingOf(v values) bool {
-	if !v[propRef{4, 25}].ok() {
-		return false
-	}
-	c, ok := codeOf(v, propRef{15, 3})
-	return ok && c != 3
+// liftingOf is the layout of the packed value: two mode bits ("lifting": Tasshack's
+// mop_pad_lifting, from its model table or, for a base with self-wash, an
+// auto-empty base: 15/3 that is not "never" = 3). known is false until the
+// layout was decided (see derive); nothing is guessed before that.
+func liftingOf(v values) (lifting, known bool) {
+	l, ok := v[vLift].value.(bool)
+	return l, ok
 }
 
 // splitGroup and combineGroup are Tasshack's DreameVacuumDevice.split_group_value /
@@ -433,7 +446,7 @@ var wetnessFor = map[int]int{1: 5, 2: 16, 3: 27}
 // packedWrite changes one number of the packed cleaning mode: it reads 4/23
 // (and what decides its layout) afresh, since the value changes in the app too,
 // and writes it back.
-func packedWrite(e *cmdEnv, change func(lifting bool, mode, self, water *int)) error {
+func packedWrite(e *cmdEnv, change func(lifting bool, mode, self, water *int) error) error {
 	vals, err := getProperties(e.ctx, e.cli, []propRef{{4, 23}, {4, 25}, {15, 3}})
 	if err != nil {
 		return err
@@ -442,9 +455,19 @@ func packedWrite(e *cmdEnv, change func(lifting bool, mode, self, water *int)) e
 	if !ok {
 		return &deviceError{Code: -1, Message: "the cleaning mode cannot be read"}
 	}
-	lifting := liftingOf(vals)
+	// The layout: the table, else a valid reading now, else the last one; if
+	// there is none the write is refused instead of guessing.
+	vals[vLiftTable] = e.vals[vLiftTable]
+	vals[vLift] = e.vals[vLift]
+	derive(vals)
+	lifting, known := liftingOf(vals)
+	if !known {
+		return pluginsdk.Errorf("unavailable_now", "the layout of the cleaning mode is not known yet (the base did not answer)")
+	}
 	m, s, w := splitGroup(int(f), lifting)
-	change(lifting, &m, &s, &w)
+	if err := change(lifting, &m, &s, &w); err != nil {
+		return err
+	}
 	return setProperty(e.ctx, e.cli, propRef{4, 23}, combineGroup(m, s, w))
 }
 
@@ -744,14 +767,9 @@ var catalog = []catEntry{
 		if !b.pr.has(propRef{4, 11}) {
 			return nil
 		}
-		// Tasshack set_resume_cleaning writes 2 instead of 1 where the model has
-		// "auto charging" (a capability this plugin cannot see; the settings key
-		// SmartCharge is its sign) and reads "on" as exactly that value; here any
-		// value above 0 reads as on.
+		// Tasshack writes 2 instead of 1 only for a model capability "auto_charging"
+		// that its table never sets (types.py: auto_charging = False), so 1 / 0.
 		on := 1
-		if b.pr.hasAuto("SmartCharge") {
-			on = 2
-		}
 		sp := switchSpec("resume_cleaning", propRef{4, 11}, []propRef{{4, 11}}, func(e *cmdEnv, v bool) error {
 			if v {
 				return setProperty(e.ctx, e.cli, propRef{4, 11}, on)
@@ -763,7 +781,7 @@ var catalog = []catEntry{
 			if !ok {
 				return nil, false
 			}
-			return map[string]any{"on": c > 0}, true
+			return map[string]any{"on": c == on}, true
 		}
 		return sp
 	}},
@@ -799,8 +817,10 @@ var catalog = []catEntry{
 		}
 		sp := selectSpecOf("cleaning_mode", enumCleaningMode, b.locale, need, false, cleaningModeOf,
 			func(e *cmdEnv, code int) error {
-				return packedWrite(e, func(lifting bool, m, _, _ *int) {
+				return packedWrite(e, func(lifting bool, m, _, _ *int) error {
 					switch {
+					case !lifting && (code == 0 || code == 3):
+						return pluginsdk.Errorf("unavailable_now", "this option needs a base with a lifting mop pad")
 					case lifting && code == 2:
 						*m = 0 // "sweeping and mopping" is 0 with a lifting mop, "sweeping" is 2
 					case lifting && code == 0:
@@ -812,6 +832,7 @@ var catalog = []catEntry{
 					default:
 						*m = code & 1
 					}
+					return nil
 				})
 			})
 		// Without a lifting mop the base has no "sweeping" and no "mopping after
@@ -831,7 +852,7 @@ var catalog = []catEntry{
 				if wetness { // Tasshack _update_water_level: the wetness level is set instead
 					return setProperty(e.ctx, e.cli, propRef{28, 1}, wetnessFor[code])
 				}
-				return packedWrite(e, func(_ bool, _, _, w *int) { *w = code })
+				return packedWrite(e, func(_ bool, _, _, w *int) error { *w = code; return nil })
 			})
 	}},
 	{"carpet_cleaning", "Teppichreinigung", "Carpet cleaning", func(b *buildEnv) *capSpec {
@@ -952,7 +973,7 @@ var catalog = []catEntry{
 				return f != 2 && f != 4
 			}, lim,
 			func(e *cmdEnv, x float64) error {
-				return packedWrite(e, func(_ bool, _, s, _ *int) { *s = int(x) })
+				return packedWrite(e, func(_ bool, _, s, _ *int) error { *s = int(x); return nil })
 			})
 	}},
 	{"self_clean_time", "Selbstreinigungszeit", "Self-clean time", func(b *buildEnv) *capSpec {
@@ -972,7 +993,7 @@ var catalog = []catEntry{
 			},
 			func(v values) bool { return selfCleanFreq(v, freq) == 2 }, lim,
 			func(e *cmdEnv, x float64) error {
-				return packedWrite(e, func(_ bool, _, s, _ *int) { *s = int(x) })
+				return packedWrite(e, func(_ bool, _, s, _ *int) error { *s = int(x); return nil })
 			})
 	}},
 
@@ -1186,7 +1207,10 @@ func cleaningModeOf(v values) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	lifting := liftingOf(v)
+	lifting, known := liftingOf(v)
+	if !known {
+		return 0, false
+	}
 	if m == 3 {
 		return 3, true
 	}

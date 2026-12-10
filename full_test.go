@@ -455,39 +455,197 @@ func TestErrorLabelsAreTheReportableValues(t *testing.T) {
 }
 
 func TestErrorNormalisationLikeTasshack(t *testing.T) {
-	props := r2469xProps()
-	f := newFakeLink("dreame.vacuum.r2469x", props)
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
 	v := newVacRig(t, f, "de")
-	// Collin's device: 112 (wet mop pad) is an ignored warning of the model, HA shows no error.
+	// The r2469x has no ignored warnings: 112 (wet mop pad) is shown.
 	f.set(propRef{2, 2}, 112.0)
 	v.round()
-	if st := v.state("error"); st.reported["value"] != "no_error" || st.reported["raw_code"] != 112.0 {
+	if st := v.state("error"); st.reported["value"] != "wet_mop_pad" || st.reported["code"] != 112.0 {
 		t.Errorf("112: %+v", st)
 	}
+	// It has the legacy warning codes (capability 171): 84 is "check mop install", 85 "dirty water tank full".
+	for code, id := range map[float64]string{84: "check_mop_install", 85: "dirty_water_tank_full"} {
+		f.set(propRef{2, 2}, code)
+		v.round()
+		if st := v.state("error"); st.reported["value"] != id || st.reported["raw_code"] != code {
+			t.Errorf("%v: %+v, want %s", code, st, id)
+		}
+	}
 	// "Unknown warning" and "remove mop" on a self-wash base are no error; "battery low" is none while charging.
-	for _, c := range []float64{84, 122, 68, 20} {
+	for _, c := range []float64{122, 68, 20} {
 		f.set(propRef{2, 2}, c)
 		v.round()
 		if st := v.state("error"); st.reported["value"] != "no_error" {
 			t.Errorf("%v: %+v", c, st)
 		}
 	}
-	// ... but "battery low" is one when the robot is not charging.
-	f.set(propRef{3, 2}, 2.0)
+	f.set(propRef{3, 2}, 2.0) // not charging: "battery low" is one
 	v.round()
 	if st := v.state("error"); st.reported["value"] != "battery_low" {
 		t.Errorf("battery low: %+v", st)
 	}
-	// The fault list 4/18 comes first (and its ignored entries are skipped).
-	f.set(propRef{2, 2}, 0.0)
-	f.set(propRef{4, 18}, "112,12,13")
-	// 4/18 is known to the device only after a detection that saw it.
-	f2 := newFakeLink("dreame.vacuum.r2469x", func() map[propRef]any { p := r2469xProps(); p[propRef{4, 18}] = "112,12,13"; return p }())
+	// A model without the legacy codes: 84 is no error.
+	f3 := newFakeLink("dreame.vacuum.zz9999", r2469xProps())
+	v3 := newVacRig(t, f3, "de")
+	f3.set(propRef{2, 2}, 84.0)
+	v3.round()
+	if st := v3.state("error"); st.reported["value"] != "no_error" {
+		t.Errorf("84 on a model without legacy codes: %+v", st)
+	}
+	// The fault list 4/18 comes first, with the legacy mapping.
+	f2 := newFakeLink("dreame.vacuum.r2469x", func() map[propRef]any { p := r2469xProps(); p[propRef{4, 18}] = "122,84,12"; return p }())
 	v2 := newVacRig(t, f2, "de")
 	v2.round()
-	if st := v2.state("error"); st.reported["value"] != "brush" || st.reported["code"] != 12.0 {
+	if st := v2.state("error"); st.reported["value"] != "check_mop_install" {
 		t.Errorf("faults: %+v", st)
 	}
+}
+
+func TestModelTableRules(t *testing.T) {
+	if r := warnRulesFor("dreame.vacuum.r2469x", "4.3.9_8002"); !r.legacy || len(r.ignored) != 0 {
+		t.Errorf("r2469x %+v", r)
+	}
+	if r := warnRulesFor("dreame.vacuum.r2412", "4.3.9_8002"); len(r.ignored) != 1 || r.ignored[0] != 84 {
+		t.Errorf("r2412 %+v", r)
+	}
+	if r := warnRulesFor("dreame.vacuum.nonexistent", ""); r.legacy || r.ignored != nil {
+		t.Errorf("unknown %+v", r)
+	}
+	if !tableLifting("dreame.vacuum.r2469x", "4.3.9_8002") || tableLifting("dreame.vacuum.zz", "") {
+		t.Error("lifting from the table")
+	}
+	if fwVersion("4.3.9_8002") != 8002 || fwVersion("") != 1 || fwVersion("4.3.9") != 1 {
+		t.Error("fwVersion")
+	}
+}
+
+func TestErrorLabelsAreDeterministic(t *testing.T) {
+	first := errorLabels("de")
+	for i := 0; i < 30; i++ {
+		if got := errorLabels("de"); fmt.Sprint(got) != fmt.Sprint(first) {
+			t.Fatal("the labels differ between calls")
+		}
+	}
+	if first["robot_stuck"] != errorText[80][0] {
+		t.Errorf("robot_stuck %q", first["robot_stuck"])
+	}
+}
+
+// The layout of the packed value is decided once and kept: a failed read of 15/3 changes neither
+// the display nor what is written.
+func TestLiftingLayoutIsKeptWhenTheBaseStopsAnswering(t *testing.T) {
+	props := r2469xProps()
+	props[propRef{4, 50}] = strings.Replace(vacSettings, `"SmartHost","v":2`, `"SmartHost","v":0`, 1)
+	// A model without a lifting mop in the table: the layout comes from 15/3.
+	f := newFakeLink("dreame.vacuum.zz9999", props)
+	ef := &errFake{fakeLink: f, codes: map[propRef]int{}}
+	out := newFakeSink()
+	r := newRunner(config{Name: "x"}, 0, "de", out, func(string) link { return linkOf{ef, f} }, "")
+	r.probes = &probeStore{dir: t.TempDir()}
+	ctx := context.Background()
+	r.round(ctx)
+	rv := &vacRig{t: t, f: f, out: out, r: r, ctx: ctx}
+	if st := rv.state("cleaning_mode"); st.reported["option"] != "sweeping_and_mopping" {
+		t.Fatalf("before: %+v", st)
+	}
+	ef.set(propRef{15, 3}, -9999) // the base times out
+	r.round(ctx)
+	if st := rv.state("cleaning_mode"); st.reported["option"] != "sweeping_and_mopping" {
+		t.Errorf("display changed: %+v", st)
+	}
+	if err := rv.cmd("cleaning_mode", "select_option", map[string]any{"option": "sweeping"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.lastSet(); toFloat(got.value) != float64(combineGroup(2, 20, 2)) {
+		t.Errorf("wrote %+v (the layout changed)", got)
+	}
+}
+
+func TestPackedWriteRefusesWhenTheLayoutIsUnknown(t *testing.T) {
+	props := r2469xProps()
+	f := newFakeLink("dreame.vacuum.zz9999", props)
+	ef := &errFake{fakeLink: f, codes: map[propRef]int{{15, 3}: -9999}} // never answers
+	out := newFakeSink()
+	r := newRunner(config{Name: "x"}, 0, "de", out, func(string) link { return linkOf{ef, f} }, "")
+	r.probes = &probeStore{dir: t.TempDir()}
+	ctx := context.Background()
+	r.round(ctx)
+	rv := &vacRig{t: t, f: f, out: out, r: r, ctx: ctx}
+	if st := rv.state("cleaning_mode"); st.avail != pluginsdk.Unavailable {
+		t.Errorf("shown although the layout is unknown: %+v", st)
+	}
+	before := len(f.sets)
+	if err := rv.cmd("cleaning_mode", "select_option", map[string]any{"option": "mopping"}); err == nil {
+		t.Error("written without knowing the layout")
+	}
+	if len(f.sets) != before {
+		t.Error("something was written")
+	}
+}
+
+func TestRedetectDelaysBackOff(t *testing.T) {
+	want := []time.Duration{time.Minute, time.Minute, 5 * time.Minute, 30 * time.Minute, 6 * time.Hour, 6 * time.Hour}
+	for i, w := range want {
+		if got := redetectDelay(i); got != w {
+			t.Errorf("after %d attempts: %v, want %v", i, got, w)
+		}
+	}
+}
+
+func TestInconclusiveDetectionLogsOnce(t *testing.T) {
+	codes := map[propRef]int{{27, 1}: -704042}
+	v, _ := newErrRig(t, codes, t.TempDir())
+	for i := 0; i < 4; i++ {
+		v.r.mu.Lock()
+		v.r.probeAt = time.Time{}
+		v.r.mu.Unlock()
+		v.round()
+	}
+	n := 0
+	for _, l := range v.out.logLines() {
+		if strings.Contains(l, "not conclusive") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d log lines", n)
+	}
+}
+
+func TestDetectAgainDeletesTheStoredResult(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	path := filepath.Join(v.data, probeFile)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	// A device that denies something clearly now; the old result must not survive a fresh detection.
+	f.mu.Lock()
+	delete(f.props, propRef{27, 3})
+	f.mu.Unlock()
+	v.r.redetect()
+	v.round()
+	var stored probeFileData
+	raw, _ := os.ReadFile(path)
+	_ = json.Unmarshal(raw, &stored)
+	if p := stored.Devices[vacExt]; p == nil || containsStr(p.Props, "27.3") {
+		t.Errorf("stored result %+v", p)
+	}
+	for _, k := range v.keys() {
+		if k == "dust_bag" {
+			t.Error("the old finding survived")
+		}
+	}
+}
+
+func containsStr(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
 
 func TestCleanGeniusLocksTheSettingsAndTheyOpenAgain(t *testing.T) {
@@ -851,16 +1009,14 @@ func TestOffPeakWithoutConfigurationIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestResumeCleaningWritesTwoWithAutoCharging(t *testing.T) {
-	props := r2469xProps()
-	props[propRef{4, 50}] = strings.Replace(vacSettings, "]", `,{"k":"SmartCharge","v":1}]`, 1)
-	f := newFakeLink("dreame.vacuum.r2469x", props)
+func TestResumeCleaningWritesOne(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
 	v := newVacRig(t, f, "de")
 	v.round()
 	if err := v.cmd("resume_cleaning", "turn_on", nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.lastSet(); got.ref != (propRef{4, 11}) || toFloat(got.value) != 2 {
+	if got := f.lastSet(); got.ref != (propRef{4, 11}) || toFloat(got.value) != 1 {
 		t.Errorf("wrote %+v", got)
 	}
 }
@@ -954,23 +1110,28 @@ func TestCommandsReadOnlyWhatTheyTouched(t *testing.T) {
 
 func TestLiftingNeedsAnAutoEmptyBaseThatIsNotNever(t *testing.T) {
 	v := values{{4, 25}: {value: 0.0}, {15, 3}: {value: 1.0}}
-	if !liftingOf(v) {
+	derive(v)
+	if l, known := liftingOf(v); !l || !known {
 		t.Error("self-wash with an auto-empty base lifts")
 	}
 	v[propRef{15, 3}] = propValue{value: 3.0}
-	if liftingOf(v) {
+	derive(v)
+	if l, _ := liftingOf(v); l {
 		t.Error("dust collection 'never' is no auto-empty base")
 	}
 	// Without lifting: bit 0 is the mode; 0 is "sweeping and mopping".
-	v = values{{4, 25}: {value: 0.0}, {15, 3}: {value: 3.0}, {4, 6}: {value: 1.0}, vPackMode: {value: 0.0}}
+	v = values{{4, 25}: {value: 0.0}, {15, 3}: {value: 3.0}, {4, 6}: {value: 1.0}, {4, 23}: {value: 0.0}}
+	derive(v)
 	if m, _ := cleaningModeOf(v); m != 2 {
 		t.Errorf("mode %d", m)
 	}
-	v[vPackMode] = propValue{value: 1.0}
+	v[propRef{4, 23}] = propValue{value: 1.0}
+	derive(v)
 	if m, _ := cleaningModeOf(v); m != 1 {
 		t.Errorf("mode %d", m)
 	}
 	v[propRef{4, 6}] = propValue{value: 0.0} // no mop: sweeping
+	derive(v)
 	if m, _ := cleaningModeOf(v); m != 0 {
 		t.Errorf("mode %d", m)
 	}

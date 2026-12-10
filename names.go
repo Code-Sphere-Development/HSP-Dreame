@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -276,31 +277,87 @@ func errorID(code int) string {
 // covers every identifier the sensor can report.
 func errorLabels(locale string) map[string]string {
 	out := make(map[string]string, len(errorIDs)+1)
-	for code, id := range errorIDs {
+	codes := make([]int, 0, len(errorIDs))
+	for code := range errorIDs {
+		codes = append(codes, code)
+	}
+	sort.Ints(codes) // several codes can share an identifier: the lowest code's text wins
+	for _, code := range codes {
 		if t, ok := errorText[code]; ok {
-			out[id] = pick(locale, t[0], t[1])
+			if _, dup := out[errorIDs[code]]; !dup {
+				out[errorIDs[code]] = pick(locale, t[0], t[1])
+			}
 		}
 	}
 	out[errorUnknown] = pick(locale, "Unbekannter Fehler", "Unknown error")
 	return out
 }
 
-// ignoredWarnings are the warnings a model does not report as an error
-// (Tasshack: capability.ignored_warnings, from its model table). For the
-// r2469x "wet mop pad" (112): Home Assistant shows "no error" for it while the
-// device reports 112.
-var ignoredWarnings = map[string][]int{"dreame.vacuum.r2469x": {112}}
+// fwVersion is the number after "_" of a firmware string ("4.3.9_8002" ->
+// 8002); 1 if there is none (Tasshack: info.version or 1).
+func fwVersion(fw string) int {
+	if i := strings.LastIndex(fw, "_"); i >= 0 {
+		if n, err := strconv.Atoi(strings.TrimSpace(fw[i+1:])); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
+// modelKey is the part of the model after the last dot (Tasshack's table key).
+func modelKey(model string) string {
+	model = strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(model, "."); i >= 0 {
+		return model[i+1:]
+	}
+	return model
+}
+
+// warnRules are the warning rules of a model (modelcaps_gen.go): the codes it
+// ignores and whether it uses the legacy warning codes.
+type warnRules struct {
+	ignored []int
+	legacy  bool
+}
+
+func warnRulesFor(model, fw string) warnRules {
+	c, ok := modelCaps[modelKey(model)]
+	if !ok {
+		return warnRules{}
+	}
+	return warnRules{ignored: c.ignored, legacy: c.legacyVer > 0 && fwVersion(fw) >= c.legacyVer}
+}
+
+// tableLifting says whether Tasshack's table gives the model a lifting mop pad
+// (MOP_PAD_LIFTING or MOP_PAD_LIFTING_PLUS) for the firmware.
+func tableLifting(model, fw string) bool {
+	c, ok := modelCaps[modelKey(model)]
+	return ok && c.liftVer > 0 && fwVersion(fw) >= c.liftVer
+}
 
 // effectiveError is the error code Tasshack shows for the device's fault list
-// (4/18, in v) and error property (raw).
-func effectiveError(v values, raw int, ignored []int) int {
+// (4/18, in v) and error property (raw) (device.py: error, _faults_changed):
+// ignored warnings first, then the legacy mapping (84 -> 85 "check mop
+// install", 85 -> 86 "dirty water tank full"), then what is no error.
+func effectiveError(v values, raw int, w warnRules) int {
 	isIgnored := func(c int) bool {
-		for _, i := range ignored {
+		for _, i := range w.ignored {
 			if i == c {
 				return true
 			}
 		}
 		return false
+	}
+	legacy := func(c int) int {
+		if w.legacy {
+			switch c {
+			case 84:
+				return 85
+			case 85:
+				return 86
+			}
+		}
+		return c
 	}
 	ch, _ := codeOf(v, propRef{3, 2})
 	charging := ch == 1 || ch == 3
@@ -311,13 +368,21 @@ func effectiveError(v values, raw int, ignored []int) int {
 	if s, ok := v[propRef{4, 18}].value.(string); ok && v[propRef{4, 18}].code == 0 {
 		for _, f := range strings.Split(s, ",") {
 			c, err := strconv.Atoi(strings.TrimSpace(f))
-			if _, known := errorIDs[c]; err != nil || !known || c == 0 || isIgnored(c) || hidden(c) {
+			if err != nil || isIgnored(c) {
+				continue
+			}
+			c = legacy(c)
+			if _, known := errorIDs[c]; !known || c == 0 || hidden(c) {
 				continue
 			}
 			return c
 		}
 	}
-	if isIgnored(raw) || hidden(raw) {
+	if isIgnored(raw) {
+		return 0
+	}
+	raw = legacy(raw)
+	if hidden(raw) {
 		return 0
 	}
 	return raw

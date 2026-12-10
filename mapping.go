@@ -297,7 +297,7 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 	// fault list 4/18 comes first; ignored warnings, "unknown error/warning",
 	// "battery low" while charging and "remove mop" on a base with self-wash are
 	// no error.
-	ignored := ignoredWarnings[p.model]
+	rules := warnRulesFor(p.model, info.FW)
 	errNeed := []propRef{r.errCode, {3, 2}, {4, 25}}
 	if pr.has(propRef{4, 18}) {
 		errNeed = append(errNeed, propRef{4, 18})
@@ -307,7 +307,7 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 		if !ok {
 			return nil, false
 		}
-		code := effectiveError(v, raw, ignored)
+		code := effectiveError(v, raw, rules)
 		return map[string]any{"value": errorID(code), "code": code, "raw_code": raw}, true
 	})
 	errSpec.need = errNeed
@@ -378,7 +378,7 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 				out[i] = *gate(&out[i], gates["suction"])
 			}
 		}
-		out = mergeCatalog(out, buildCatalog(&buildEnv{pr: pr, locale: locale, lifting: pr.has(propRef{4, 25}) && pr.has(propRef{15, 3}),
+		out = mergeCatalog(out, buildCatalog(&buildEnv{pr: pr, locale: locale, lifting: tableLifting(p.model, info.FW) || (pr.has(propRef{4, 25}) && pr.has(propRef{15, 3})),
 			noPad: p.has(fNoMopPad)}))
 	}
 	for i := range out {
