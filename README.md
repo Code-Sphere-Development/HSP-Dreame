@@ -15,8 +15,9 @@ laufenden Betrieb die Cloud.
 
 ## Was es kann
 
-Ein Gerät je Saugroboter (beliebig viele), Kennung = miIO-Geräte-ID (bleibt auch bei neuer IP-Adresse gleich). Welche Funktionen ein Gerät hat, entscheidet die
-Modelltabelle (nächster Abschnitt); nur Funktionen, die das Modell laut Tabelle hat, werden angelegt.
+Ein Gerät je Saugroboter (beliebig viele), Kennung = miIO-Geräte-ID (bleibt auch bei neuer IP-Adresse gleich). Welche Funktionen ein Gerät hat,
+findet das Plugin **durch Nachfragen** heraus (Abschnitt „Erkennung“); die Modelltabelle (übernächster Abschnitt) bleibt als Grundlage und
+Rückfall. Angelegt wird nur, was das Gerät beantwortet.
 
 | In HomeSphere | Art | Herkunft (siid/piid) |
 |---|---|---|
@@ -36,12 +37,62 @@ Modelltabelle (nächster Abschnitt); nur Funktionen, die das Modell laut Tabelle
 | **Modell**, **Firmware-Version** | Sensoren (Diagnose) | `miIO.info` |
 | **Reinigungsmodus (Rohwert)**, **Wassermenge (Rohwert)** | Sensoren (Diagnose), nur Modelle mit gepacktem Reinigungsmodus | 4/23, 4/5 |
 
+### Funktionen aus der Erkennung (ab 0.4.0)
+
+Ziel ist der Funktionsumfang der Home-Assistant-Integration [Tasshack/dreame-vacuum](https://github.com/Tasshack/dreame-vacuum) ohne Karten.
+Die Werte, Einheiten und Optionen stammen aus deren Quellcode (`dreame/types.py`, `const.py`, `device.py`, `sensor.py`, `switch.py`,
+`select.py`, `number.py`, `button.py`, `time.py`, Stand `fec086caf064f2681e8bcc7be20a0d0ef54f444d`). Alle Namen sind deutsch und englisch
+(nach Systemsprache), die Schlüssel stabil in snake_case; die Schlüssel der Version 0.3 sind unverändert.
+
+| Art | Schlüssel (siid/piid) |
+|---|---|
+| **Sensoren** (Klartext über `value_labels`, die Kennung bleibt stabil) | `status` 4/1, `task_status` 4/7, `charging_status` 3/2 (bei 100 % „vollständig geladen“), `relocation_status` 4/20, `self_wash_base_status` 4/25 (Waschen, Trocknen, Wasser nachfüllen …), `auto_empty_status` 15/5, `dust_collection` 15/3, `drainage_status` 4/60, `station_drainage_status` 27/5, `low_water_warning` 4/41, `task_type` 4/58 (Diagnose), `mop_pad` 4/6, `clean_water_tank` 27/1, `dirty_water_tank` 27/2, `dust_bag` 27/3, `detergent_status` 27/4, `drying_progress` 4/64, `mapping_time` 4/2 (nur während der Kartierung, sonst „nicht verfügbar“), Firmware (Diagnose; über die Cloud aus der Geräteliste) |
+| **Fehler als Klartext** | `error` 2/2: der Wert ist jetzt der Text („Wischpad zu nass“), `code` im Zustand die Nummer; Code 0 = „Kein Fehler“; ein unbekannter Code heißt „Fehler <n>“ / „Error <n>“. Tabelle: alle Codes der Integration (rund 140) |
+| **Verschleißteile, Zähler** | wie bisher (Haupt-/Seitenbürste, Filter, Sensoren, ggf. Wischpad: % und Restzeit h; Reinigungen, Fläche, Zeit gesamt) |
+| **Schalter** (geschrieben als 0/1) | `resume_cleaning` 4/11, `carpet_boost` 4/12, `obstacle_avoidance` 4/21, `customized_cleaning` 4/26, `child_lock` 4/27, `self_clean` 4/34, `auto_water_refilling` 4/51, `dnd` (5/4 oder 5/1), `off_peak_charging` 3/3; aus der Einstellungsliste 4/50: `auto_drying` (AutoDry), `collision_avoidance` (LessColl), `floor_direction_cleaning` (MaterialDirectionClean), `mop_extend` (MopExtrSwitch), `gap_cleaning_extension` (LacuneMopScalable), `mopping_under_furnitures` (MopScalable2) |
+| **Auswahlen** | `cleaning_mode` (4/23, gepackt), `mop_pad_humidity` (4/23 gepackt oder 28/1), `carpet_cleaning` 4/36, `drying_time` 4/40 (1h–5h), `mop_wash_level` 4/46, `auto_empty_mode` 15/1; aus 4/50: `mop_extend_frequency` (ExtrFreq), `self_clean_frequency` (BackWashType), `cleaning_route` (CleanRoute), `cleangenius` (SmartHost); dazu wie bisher `suction` |
+| **Zahlen** | `volume` 7/1 (0–100 %, spielt nach dem Setzen einen Ton wie Tasshack), `wetness_level` 28/1 (1–32), `self_clean_area` (m²) und `self_clean_time` (min) aus 4/23, je nach Selbstreinigungsfrequenz verfügbar |
+| **Zeiten** | `dnd_start`, `dnd_end` (5/4 oder 5/2, 5/3), `off_peak_charging_start`, `off_peak_charging_end` (3/3) als Text `HH:MM` (Typ `text` mit Muster; das SDK hat keinen Zeit-Typ) |
+| **Tasten** | `reset_main_brush`/`reset_side_brush`/`reset_filter`/`reset_sensor`/`reset_mop_pad` (Aktionen 9/1, 10/1, 11/1, 16/1, 18/1), `start_auto_empty` 15/1, `toggle_washing` und `toggle_drying` (Aktion 4/4 mit „2,1“ / „1,0“ / „1,1“ und „3,1“ / „3,0“), `start_draining` („7,1“), `base_station_cleaning` („5,1“), `base_station_self_repair` (Eigenschaft 99/8 = `{"bittest":[17,0]}`), `clear_warning` (Aktion 4/3 mit `[<Code>]`, sonst 4/60 = 0 oder 4/41 = 1), `start_mapping` (Aktion 4/1) |
+
+**Gepackter Reinigungsmodus (4/23):** Bei Robotern mit Wischstation liegen Reinigungsmodus, Selbstreinigungswert und Wasserstufe in *einer*
+Zahl. Das Plugin übernimmt Tasshacks `split_group_value`/`combine_group_value` (Modus = unteres Byte, mit „Wischpad-Anhebung“ die unteren zwei
+Bits; Selbstreinigung = zweites Byte; Wasser = ab Bit 16) und liest den Wert vor jedem Schreiben frisch. Mit Wischpad-Anhebung (Station mit
+Selbstwäsche **und** Absaugung) ist 0 „Saugen und Wischen“ und 2 „Saugen“. Wo das Gerät 28/1 (Feuchtigkeitsstufe) kennt, setzt die Auswahl der
+Wischpad-Feuchtigkeit diese Stufe (5/16/27), wie Tasshack.
+
+### Erkennung statt Tabelle
+
+Beim (Neu-)Verbinden fragt das Plugin per `get_properties` jede Eigenschaft ab, die Tasshack für Dreame-Sauger kennt und die hier genutzt wird
+(rund 80, in Blöcken: lokal 10, über die Cloud 15 je Anfrage; die langen JSON-Werte 3/3, 4/50 und 5/4 einzeln, wie Tasshacks
+`BULK_PROPERTIES`), und liest die Schlüssel der Einstellungsliste 4/50. Angelegt wird, was **mit Code 0 und einem Wert** antwortet – wie bei
+Tasshack, das Eigenschaften ohne Wert verwirft. Ein unbekanntes Modell bekommt seine Funktionen allein daraus; ein Modell der Tabelle behält
+seine und verliert, was das Gerät nicht beantwortet. Der Ablauf:
+
+- Das Ergebnis steht je Roboter in `probe.json` im Datenordner (eigene Datei, Rechte `0600`; `devices.json` bleibt unverändert und gültig).
+- Erneut geprüft wird bei einem anderen Modell oder einer anderen Firmware (lokal aus `miIO.info`, über die Cloud aus der Geräteliste), nach
+  30 Tagen und wenn die Datei fehlt oder beschädigt ist. Beim Entfernen des Roboters wird der Eintrag gelöscht.
+- Ist die Antwort nicht eindeutig (die Zustandseigenschaft 2/1 fehlt) oder das Modell der ersten Generation (`ma1808` …), gilt nur die Tabelle.
+- Lokal (miIO) und über die Cloud läuft dasselbe (beide sind eine `rpc`-Verbindung).
+- Funktionen, die Tasshack über Modellfähigkeiten (nicht über Eigenschaften) schaltet, sind **nicht** nachgebildet: Tasshacks Fähigkeitstabelle je
+  Modell liegt in einer verschlüsselten Datei der Integration. Das Plugin nimmt stattdessen die Anwesenheit der Eigenschaft bzw. des Schlüssels der
+  Einstellungsliste als Zeichen. Die Folge kann sein, dass ein Gerät eine Funktion angeboten bekommt, die Home Assistant für dasselbe Gerät
+  ausblendet (oder umgekehrt); die Tabelle kann das mit `fNoMopPad` & Co. überstimmen (so beim `r2469x` für das Wischpad als Verschleißteil).
+
+### Abfrage (Polling)
+
+Das Mindestintervall der Cloud bleibt 15 s. Je Abfrage werden nur die **schnellen** Werte gelesen (Zustand, Fehler, Akku, Laden, Status,
+Aufgabenstatus, Station, Tanks, Saugstufe, gepackter Reinigungsmodus, laufende Zeit/Fläche: beim `r2469x` rund 25 Eigenschaften = 2 Anfragen über
+die Cloud). Selten ändernde Werte (Verschleißteile, Zähler, Lautstärke, Schalter, Einstellungsliste, Nicht-stören-Zeiten, Nebentarif) werden alle
+**5 Minuten** gelesen, nach einem Befehl des Plugins sofort einmal mit. Ein Wert, den eine Antwort auslässt, wird „nicht verfügbar“ (nie ein
+alter Wert).
+
 Der Zustand des Roboters (`state` im `vacuum`, Wert des Sensors „Zustand“) ist ein stabiler englischer Bezeichner, nicht die Zahl und
 nicht der Text in Systemsprache: `sweeping`, `idle`, `paused`, `error`, `returning`, `charging`, `mopping`, `drying`, `washing`,
 `returning_to_wash`, `building`, `sweeping_and_mopping`, `charging_completed`, `upgrading`, … (38 Werte; ein unbekannter Wert heißt
 `unknown`). Die rohe Zahl steht daneben im Zustand (`code`). Automationen vergleichen mit dem Bezeichner; der Klartext (Deutsch/Englisch,
-nach Systemsprache) kommt über `value_labels` und ändert eine Automation nie. Beim Fehler ist der Wert die Fehlernummer als Text (`"0"` =
-kein Fehler); die Beschriftungen kennen rund 130 Fehlercodes.
+nach Systemsprache) kommt über `value_labels` und ändert eine Automation nie. Der **Fehler** ist die Ausnahme: sein Wert ist der Klartext in
+Systemsprache (die Nummer steht im Zustand als `code`; wer vergleichen will, nimmt `code`). Bis 0.3 war der Wert die Nummer als Text.
 
 Nach einem Befehl fragt das Plugin sofort und noch einmal nach zwei Sekunden ab. Auswahl und Schalter melden den neuen Wert sofort, die
 nächste Abfrage korrigiert ihn, falls das Gerät etwas anderes meldet.
@@ -50,9 +101,10 @@ nächste Abfrage korrigiert ihn, falls das Gerät etwas anderes meldet.
 
 Das Plugin erkennt das Modell über `miIO.info` und wählt danach die Zuordnung. **Kein Modell wurde an einem echten Gerät ausprobiert**:
 Die Zuordnung je Modell ist aus der öffentlichen MIoT-Spezifikation des Modells abgeleitet (Status „Spezifikation“), die Tests laufen nur
-gegen Fakes. Ein Modell, das nicht in der Tabelle steht, bekommt das **generische Profil** (Status „generisch“): Zustand, Fehler, Akku,
-Lädt, Saugstufe, Reinigungsdauer und -fläche, Start, Pause, Stopp, Zur Station, Orten, Modell und Firmware, ohne Verbrauchsteile, Zähler,
-Wassermenge und Nicht stören. Fragt ein Gerät eine Eigenschaft nicht, steht die Funktion „nicht verfügbar“ (Grund `no_value`).
+gegen Fakes. Ein Modell, das nicht in der Tabelle steht, bekommt das **generische Profil** (Status „generisch“) als Grundlage: Zustand, Fehler, Akku,
+Lädt, Saugstufe, Reinigungsdauer und -fläche, Start, Pause, Stopp, Zur Station, Orten, Modell und Firmware – und dazu **alles, was die Erkennung
+findet** (Verbrauchsteile, Zähler, Nicht stören, die Funktionen oben). Eine Eigenschaft, die ein Gerät nach der Erkennung nicht mehr beantwortet,
+steht „nicht verfügbar“ (Grund `no_value`).
 
 Modelle tragen den Präfix `dreame.vacuum.`; hier ohne ihn:
 
@@ -65,6 +117,7 @@ Modelle tragen den Präfix `dreame.vacuum.`; hier ohne ihn:
 | `p2027` `r2104` `r2210` `r2228` `r2254` | gepackter Reinigungsmodus, zusätzlich Wischpad |
 | `r2216o` | gepackter Reinigungsmodus, zusätzlich Sensoren reinigen |
 | `r2215` `r2228o` `r2228z` `r2232a` `r2232c` `r2233` `r2235` `r2246` `r2247` `r2251o` | gepackter Reinigungsmodus, zusätzlich Wischpad und Sensoren reinigen |
+| `r2469x` (L10s Ultra Gen 2) | nicht aus einer Spezifikation, sondern aus dem, was die Home-Assistant-Integration für das Gerät zeigt: Saugstufe 4/4, Zähler, Bürsten/Filter, Sensoren reinigen, gepackter Reinigungsmodus; **kein** Wischpad als Verschleißteil; alles Weitere aus der Erkennung |
 | `p2156` | kleinste Spezifikation: Zustand, Fehler, Akku, Lädt, Saugstufe (2/3), Pause und Stopp (dieselbe Aktion 2/2), Zur Station; kein Orten |
 | `ma1808` `mb1808` `mc1808` `md1808` (Erste Generation, „1C“) | eigene Anordnung der Dienste (Zustand 3/2, Akku 2/1, Saugstufe 18/6, Nicht stören 20/1, Bürsten/Filter 26/27/28, Zähler 18/13–15, Orten 17/1); Pause und Stopp sind dieselbe Aktion 3/2; keine Reinigungsdauer, keine Wassermenge |
 | alle anderen | generisch (siehe oben) |
@@ -78,6 +131,20 @@ Modellen (eine Aktion für beides) ist eine Annahme; die Wertelisten für Saugst
 (4/23); die Home-Assistant-Integration setzt sie je nach Fähigkeiten des Modells unterschiedlich zusammen. Weil das Plugin diese
 Fähigkeiten nicht sicher kennt, schreibt es dort nichts und zeigt nur die Rohwerte als Diagnose-Sensoren. Saugstufe, Start, Stopp und
 die übrigen Funktionen bleiben nutzbar.
+
+### Noch offen
+
+- **Karten und Räume:** Kartenansichten, Raumlisten, aktueller Raum (kommt aus der Karte), Bodenmaterial und Sichtbarkeit je Raum,
+  Raumnamen, Kartendrehung, Reinigungsverlauf, Zonen/Räume gezielt reinigen: nicht in diesem Schritt.
+- Weitere Verschleißteile anderer Modelle (Tank-Filter, Silberionen, Abstreifer, Radwartung, Auflockerwalze, Walzenfilter, Wasserauslassfilter,
+  Waschbrett, Reinigungsmittel-Menge) und Schalter/Auswahlen, die Home Assistant nur bei bestimmten Modellfähigkeiten zeigt (KI-Hinderniserkennung,
+  Haustiererkennung, Teppicherkennung, Mehrstockwerk-Karte, Wassertemperatur, Mopp-Druck, Kurzbefehle …).
+- Die **intelligente Absaug-Stufe** (`DreameVacuumAutoEmptyModeV2`) neuerer Stationen: das Plugin kennt nur „aus / Standard / hohe / niedrige
+  Häufigkeit“.
+- **Ungeprüft am Gerät** ist alles in diesem Abschnitt: die Werte stammen aus dem Quellcode von Tasshack, nicht aus einem Versuch mit
+  einem Roboter. Besonders unsicher: die Schreibwerte der Tasten (Aktion 4/4), die Selbstreparatur (99/8), die Wertebereiche der Selbstreinigung
+  (10–35 m², 10–50 min; Tasshack leitet sie je Modell ab), die Optionen der Trocknungszeit (1–5 h; Tasshack kennt je Modell 1–3, 3–5 oder eine
+  Liste) und die Bedeutung von 4/23 bei Robotern ohne Wischpad-Anhebung.
 
 ## Einrichtung
 
