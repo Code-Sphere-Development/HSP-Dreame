@@ -536,8 +536,9 @@ func TestErrorLabelsAreDeterministic(t *testing.T) {
 func TestLiftingLayoutIsKeptWhenTheBaseStopsAnswering(t *testing.T) {
 	props := r2469xProps()
 	props[propRef{4, 50}] = strings.Replace(vacSettings, `"SmartHost","v":2`, `"SmartHost","v":0`, 1)
-	// A model without a lifting mop in the table: the layout comes from 15/3.
-	f := newFakeLink("dreame.vacuum.zz9999", props)
+	// A model without a lifting mop in the table: Tasshack's rule (self-wash and an
+	// auto-empty base) decides once, at the detection.
+	f := newFakeLink("dreame.vacuum.p2028", props)
 	ef := &errFake{fakeLink: f, codes: map[propRef]int{}}
 	out := newFakeSink()
 	r := newRunner(config{Name: "x"}, 0, "de", out, func(string) link { return linkOf{ef, f} }, "")
@@ -1108,32 +1109,125 @@ func TestCommandsReadOnlyWhatTheyTouched(t *testing.T) {
 	}
 }
 
-func TestLiftingNeedsAnAutoEmptyBaseThatIsNotNever(t *testing.T) {
-	v := values{{4, 25}: {value: 0.0}, {15, 3}: {value: 1.0}}
-	derive(v)
-	if l, known := liftingOf(v); !l || !known {
-		t.Error("self-wash with an auto-empty base lifts")
+func TestLiftingIsDecidedByTasshacksRule(t *testing.T) {
+	vals := func(selfWash, dust any) map[propRef]propValue {
+		m := map[propRef]propValue{{4, 45}: {code: -4001}}
+		if selfWash != nil {
+			m[propRef{4, 25}] = propValue{value: selfWash}
+		} else {
+			m[propRef{4, 25}] = propValue{code: -4001}
+		}
+		if dust != nil {
+			m[propRef{15, 3}] = propValue{value: dust}
+		} else {
+			m[propRef{15, 3}] = propValue{code: -4001}
+		}
+		return m
 	}
-	v[propRef{15, 3}] = propValue{value: 3.0}
-	derive(v)
-	if l, _ := liftingOf(v); l {
-		t.Error("dust collection 'never' is no auto-empty base")
+	decide := func(model string, v map[propRef]propValue) *bool {
+		var present []propRef
+		for r, x := range v {
+			if x.ok() {
+				present = append(present, r)
+			}
+		}
+		return decideLifting(model, "4.3.9_8002", newProbeResult(model, "", present, nil), v)
 	}
-	// Without lifting: bit 0 is the mode; 0 is "sweeping and mopping".
-	v = values{{4, 25}: {value: 0.0}, {15, 3}: {value: 3.0}, {4, 6}: {value: 1.0}, {4, 23}: {value: 0.0}}
-	derive(v)
-	if m, _ := cleaningModeOf(v); m != 2 {
-		t.Errorf("mode %d", m)
+	want := func(name string, got *bool, w *bool) {
+		if (got == nil) != (w == nil) || (got != nil && *got != *w) {
+			t.Errorf("%s: %v, want %v", name, got, w)
+		}
 	}
-	v[propRef{4, 23}] = propValue{value: 1.0}
-	derive(v)
-	if m, _ := cleaningModeOf(v); m != 1 {
-		t.Errorf("mode %d", m)
+	yes, no := true, false
+	want("table lifting", decide("dreame.vacuum.r2469x", vals(nil, nil)), &yes)
+	want("self-wash + auto-empty base (table has auto_emptying)", decide("dreame.vacuum.p2028", vals(0.0, 1.0)), &yes)
+	want("15/3 'never'", decide("dreame.vacuum.p2028", vals(0.0, 3.0)), &no)
+	want("15/3 clearly absent", decide("dreame.vacuum.p2028", vals(0.0, nil)), &no)
+	want("no self-wash", decide("dreame.vacuum.p2028", vals(nil, 1.0)), &no)
+	want("model without auto_emptying", decide("dreame.vacuum.zz9999", vals(0.0, 1.0)), &no)
+	undecided := vals(0.0, nil)
+	undecided[propRef{15, 3}] = propValue{code: -9999}
+	want("15/3 timed out", decide("dreame.vacuum.p2028", undecided), nil)
+}
+
+// A self-wash base without 15/3 on a model without a table lift: not lifting, the cleaning mode
+// is available and writable, the offered options are exactly what can be written, and a later
+// 15/3 (even "never") changes nothing.
+func TestNoLiftingLayoutIsUsableAndStays(t *testing.T) {
+	props := r2469xProps()
+	delete(props, propRef{15, 3})
+	delete(props, propRef{15, 5})
+	props[propRef{4, 50}] = strings.Replace(vacSettings, `"SmartHost","v":2`, `"SmartHost","v":0`, 1)
+	props[propRef{4, 23}] = float64(combineGroup(0, 20, 2))
+	f := newFakeLink("dreame.vacuum.zz9999", props)
+	v := newVacRig(t, f, "de")
+	v.round()
+	if st := v.state("cleaning_mode"); st.avail != pluginsdk.Available || st.reported["option"] != "sweeping_and_mopping" {
+		t.Fatalf("cleaning mode %+v", st)
 	}
-	v[propRef{4, 6}] = propValue{value: 0.0} // no mop: sweeping
-	derive(v)
-	if m, _ := cleaningModeOf(v); m != 0 {
-		t.Errorf("mode %d", m)
+	opts := capByKey(t, v.out.device(), "cleaning_mode").Attributes["options"].([]string)
+	for _, o := range []string{"sweeping", "mopping", "sweeping_and_mopping", "mopping_after_sweeping"} {
+		err := v.cmd("cleaning_mode", "select_option", map[string]any{"option": o})
+		offered := false
+		for _, x := range opts {
+			offered = offered || x == o
+		}
+		if offered != (err == nil) {
+			t.Errorf("%s: offered %v, write error %v", o, offered, err)
+		}
+	}
+	if got := f.lastSet(); toFloat(got.value) != float64(combineGroup(0, 20, 2)) { // sweeping_and_mopping last
+		t.Errorf("wrote %+v", got)
+	}
+	f.set(propRef{15, 3}, 3.0)
+	f.set(propRef{15, 3}, 1.0)
+	v.r.slowEvery = time.Nanosecond
+	time.Sleep(time.Millisecond)
+	v.round()
+	if st := v.state("cleaning_mode"); st.reported["option"] != "sweeping_and_mopping" {
+		t.Errorf("the layout changed with 15/3: %+v", st)
+	}
+	if err := v.cmd("cleaning_mode", "select_option", map[string]any{"option": "mopping"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.lastSet(); toFloat(got.value) != float64(combineGroup(1, 20, 2)) {
+		t.Errorf("wrote %+v", got)
+	}
+	// The layout is stored with the detection and survives a restart.
+	out := newFakeSink()
+	f2 := newFakeLink("dreame.vacuum.zz9999", func() map[propRef]any {
+		p := r2469xProps()
+		p[propRef{4, 23}] = float64(combineGroup(1, 20, 2))
+		p[propRef{4, 50}] = props[propRef{4, 50}]
+		return p
+	}())
+	r2 := newRunner(config{Name: "x"}, 0, "de", out, func(string) link { return f2 }, "")
+	r2.probes = &probeStore{dir: v.data}
+	r2.round(v.ctx)
+	if st := out.state(capID(vacExt, "cleaning_mode")); st.reported["option"] != "mopping" {
+		t.Errorf("after a restart (15/3 is 1 now, the stored layout is not lifting): %+v", st)
+	}
+}
+
+func TestLayoutSurvivesReannounce(t *testing.T) {
+	f := newFakeLink("dreame.vacuum.r2469x", r2469xProps())
+	v := newVacRig(t, f, "de")
+	v.round()
+	v.r.mu.Lock()
+	info, ext, pr := v.r.info, v.r.extID, v.r.pr
+	v.r.mu.Unlock()
+	if err := v.r.announce(info, ext, true, pr); err != nil {
+		t.Fatal(err)
+	}
+	v.round()
+	if st := v.state("cleaning_mode"); st.reported["option"] == nil && st.avail != pluginsdk.Unavailable {
+		t.Errorf("%+v", st)
+	}
+	v.r.mu.Lock()
+	l, known := liftingOf(v.r.vals)
+	v.r.mu.Unlock()
+	if !known || !l {
+		t.Error("the layout was lost by announce")
 	}
 }
 
@@ -1710,6 +1804,8 @@ func TestDetectionIsRepeatedForANewFirmwareOrModel(t *testing.T) {
 func TestOldDetectionIsRepeated(t *testing.T) {
 	s := &probeStore{dir: t.TempDir()}
 	p := newProbeResult("m", "1", []propRef{{2, 1}}, nil)
+	lift := false
+	p.Lift = &lift
 	p.At = time.Now().Add(-probeMaxAge - time.Hour).Unix()
 	if err := s.save("x", p); err != nil {
 		t.Fatal(err)

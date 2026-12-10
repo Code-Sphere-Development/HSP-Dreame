@@ -373,12 +373,13 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 		add(textSensor("firmware", true, nil, func(values) (map[string]any, bool) { return map[string]any{"value": fw}, true }))
 	}
 	if pr != nil {
+		liftBuild, liftKnownBuild := liftFor(p.model, info.FW, pr)
 		for i := range out {
 			if out[i].cap.Key == "suction" { // locked where Tasshack locks it (mopping, mapping, CleanGenius)
 				out[i] = *gate(&out[i], gates["suction"])
 			}
 		}
-		out = mergeCatalog(out, buildCatalog(&buildEnv{pr: pr, locale: locale, lifting: tableLifting(p.model, info.FW) || (pr.has(propRef{4, 25}) && pr.has(propRef{15, 3})),
+		out = mergeCatalog(out, buildCatalog(&buildEnv{pr: pr, locale: locale, lifting: liftBuild, liftKnown: liftKnownBuild,
 			noPad: p.has(fNoMopPad)}))
 	}
 	for i := range out {

@@ -60,6 +60,11 @@ type probeResult struct {
 	Props []string `json:"props"` // "siid.piid" of the properties that answered with a value
 	Auto  []string `json:"auto"`  // keys of the settings list (4/50) the device has
 	At    int64    `json:"at"`    // Unix time of the detection
+	// Lift is the layout of the packed cleaning mode (4/23): two mode bits ("lifting",
+	// Tasshack's mop_pad_lifting). It is decided once, when the detection is
+	// unambiguous, stored here and never decided again while the device runs
+	// (nil: not decided yet).
+	Lift *bool `json:"lift,omitempty"`
 
 	set  map[propRef]bool
 	auto map[string]bool
@@ -174,7 +179,41 @@ func runProbe(ctx context.Context, cli rpc, model, fw string) (res *probeResult,
 	if !res.has(propRef{2, 1}) {
 		return nil, false, nil
 	}
+	res.Lift = decideLifting(model, fw, res, vals)
 	return res, conclusive, nil
+}
+
+// decideLifting is Tasshack's rule (types.py, DreameVacuumDeviceCapability):
+//
+//	auto_empty_base = 15/3 present                                     (line 3299)
+//	... and False if not capability.auto_emptying (table, 83) or 15/3 == 3 "never"  (3352-3357)
+//	mop_pad_lifting = table 64 or table 15 (lifting_plus)
+//	                  or mop_pad_unmounting (table 1 and 4/45 present)
+//	                  or (self_wash_base (4/25 present) and auto_empty_base)  (3429-3433)
+//
+// nil if 4/25, 15/3 or 4/45 got no clear answer (then it is decided later).
+func decideLifting(model, fw string, pr *probeResult, vals map[propRef]propValue) *bool {
+	clear := func(r propRef) bool {
+		v, ok := vals[r]
+		return ok && (v.ok() || v.code == 0 || absentCode(v.code))
+	}
+	yes := func(b bool) *bool { return &b }
+	if tableLifting(model, fw) {
+		return yes(true)
+	}
+	if !clear(propRef{4, 25}) || !clear(propRef{15, 3}) || !clear(propRef{4, 45}) {
+		return nil
+	}
+	c, hasTable := modelCaps[modelKey(model)]
+	v := fwVersion(fw)
+	unmount := hasTable && c.unmountVer > 0 && v >= c.unmountVer && pr.has(propRef{4, 45})
+	autoEmpty := pr.has(propRef{15, 3}) && hasTable && c.emptyingVer > 0 && v >= c.emptyingVer
+	if autoEmpty {
+		if d, ok := vals[propRef{15, 3}].num(); ok && int(d) == 3 {
+			autoEmpty = false
+		}
+	}
+	return yes(unmount || (pr.has(propRef{4, 25}) && autoEmpty))
 }
 
 // mergeProbe unites an earlier detection with a new one: what was found once is
@@ -195,7 +234,10 @@ func mergeProbe(prev, cur *probeResult) *probeResult {
 			auto[s] = true
 		}
 	}
-	out := &probeResult{Model: cur.Model, FW: cur.FW, At: cur.At}
+	out := &probeResult{Model: cur.Model, FW: cur.FW, At: cur.At, Lift: prev.Lift}
+	if out.Lift == nil {
+		out.Lift = cur.Lift
+	}
 	for s := range set {
 		out.Props = append(out.Props, s)
 	}
@@ -259,8 +301,8 @@ func (s *probeStore) load(did, model, fw string) *probeResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.read().Devices[did]
-	if p == nil || p.Model != model || p.FW != fw || len(p.Props) == 0 {
-		return nil
+	if p == nil || p.Model != model || p.FW != fw || len(p.Props) == 0 || p.Lift == nil {
+		return nil // (an entry without a layout is from an older version: detect again)
 	}
 	if time.Since(time.Unix(p.At, 0)) > probeMaxAge {
 		return nil

@@ -335,6 +335,18 @@ func tableLifting(model, fw string) bool {
 	return ok && c.liftVer > 0 && fwVersion(fw) >= c.liftVer
 }
 
+// liftFor is the layout of the packed cleaning mode: what the detection decided,
+// else the table's lifting capability; known is false if neither tells.
+func liftFor(model, fw string, pr *probeResult) (lift, known bool) {
+	if pr != nil && pr.Lift != nil {
+		return *pr.Lift, true
+	}
+	if tableLifting(model, fw) {
+		return true, true
+	}
+	return false, false
+}
+
 // effectiveError is the error code Tasshack shows for the device's fault list
 // (4/18, in v) and error property (raw) (device.py: error, _faults_changed):
 // ignored warnings first, then the legacy mapping (84 -> 85 "check mop

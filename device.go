@@ -222,6 +222,10 @@ func (r *runner) connect(ctx context.Context) error {
 	// A failed detection does not keep the vacuum from being reported: the
 	// model table, or what an earlier detection found, is used until it works.
 	if force { // "detect again": the stored result is deleted, not just ignored
+		r.mu.Lock()
+		r.probeTry = 0 // and the back-off starts again
+		r.mu.Unlock()
+		r.out.Logf("info", "detecting the vacuum's functions again")
 		if err := r.probes.forget(ext); err != nil {
 			r.out.Logf("warn", "the stored detection could not be removed: %v", err)
 		}
@@ -382,8 +386,8 @@ func (r *runner) announce(info deviceInfo, ext string, connected bool, pr *probe
 	r.specs, r.order, r.sent = byID, order, map[string]string{}
 	r.pr = pr
 	r.fastList, r.slowList, r.vals, r.lastSlow, r.extra = fast, slowOnly, values{}, time.Time{}, map[propRef]bool{}
-	if tableLifting(info.Model, info.FW) {
-		r.vals[vLiftTable] = propValue{value: true}
+	if l, known := liftFor(info.Model, info.FW, pr); known {
+		r.vals[vLift] = propValue{value: l}
 	}
 	r.mu.Unlock()
 	if connected && !prof.known {

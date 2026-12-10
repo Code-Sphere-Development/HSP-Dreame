@@ -25,10 +25,10 @@ var (
 	vDndOn, vDndStart, vDndEnd       = propRef{-2, 1}, propRef{-2, 2}, propRef{-2, 3} // from 5/4 (the task list) or 5/1..5/3
 	vOffOn, vOffStart, vOffEnd       = propRef{-3, 1}, propRef{-3, 2}, propRef{-3, 3} // from 3/3
 	vPackMode, vPackSelf, vPackWater = propRef{-4, 1}, propRef{-4, 2}, propRef{-4, 3} // from 4/23
-	// The layout of 4/23 (two mode bits, "lifting"): vLiftTable is set by the
-	// runner if Tasshack's model table says so; vLift holds the last layout
-	// decided from the device (15/3) and is kept when a later read fails.
-	vLiftTable, vLift = propRef{-5, 1}, propRef{-5, 2}
+	// The layout of 4/23 (two mode bits, "lifting"): decided once by the detection
+	// (probe.go, decideLifting) and stored with it; the runner puts it here when it
+	// announces the device. Nothing at run time decides it again.
+	vLift = propRef{-5, 2}
 )
 
 // autoKeys are the keys of the settings list (4/50, DreameVacuumAutoSwitchProperty)
@@ -56,15 +56,7 @@ func derive(vals values) {
 			delete(vals, k)
 		}
 	}
-	// The layout of the packed value is decided once from the table, else from
-	// the first valid reading of 15/3, and then kept.
-	if t := vals[vLiftTable]; t.value == true {
-		vals[vLift] = propValue{value: true}
-	} else if vals[propRef{4, 25}].ok() {
-		if c, ok := codeOf(vals, propRef{15, 3}); ok {
-			vals[vLift] = propValue{value: c != 3}
-		}
-	}
+	// (vLift is kept: see above.)
 	// The settings list.
 	if v := vals[settingsRef]; v.ok() {
 		if s, ok := v.value.(string); ok {
@@ -140,9 +132,8 @@ func autoRef0(key string) propRef {
 }
 
 // liftingOf is the layout of the packed value: two mode bits ("lifting": Tasshack's
-// mop_pad_lifting, from its model table or, for a base with self-wash, an
-// auto-empty base: 15/3 that is not "never" = 3). known is false until the
-// layout was decided (see derive); nothing is guessed before that.
+// mop_pad_lifting). known is false until the detection decided it; nothing is
+// guessed before that.
 func liftingOf(v values) (lifting, known bool) {
 	l, ok := v[vLift].value.(bool)
 	return l, ok
@@ -209,10 +200,11 @@ func (e *cmdEnv) confirmAndRefresh(st map[string]any) {
 
 // buildEnv is what a catalog entry decides its existence with.
 type buildEnv struct {
-	pr      *probeResult
-	locale  string
-	lifting bool // the packed value probably has two mode bits (options only; the values decide at run time)
-	noPad   bool // the model table says the mop pad is no consumable
+	pr        *probeResult
+	locale    string
+	lifting   bool // the layout of the packed value (the same one the runner uses)
+	liftKnown bool // false: the detection has not decided it yet
+	noPad     bool // the model table says the mop pad is no consumable
 }
 
 // catEntry is one capability of the catalog; build returns nil if the device
@@ -447,7 +439,7 @@ var wetnessFor = map[int]int{1: 5, 2: 16, 3: 27}
 // (and what decides its layout) afresh, since the value changes in the app too,
 // and writes it back.
 func packedWrite(e *cmdEnv, change func(lifting bool, mode, self, water *int) error) error {
-	vals, err := getProperties(e.ctx, e.cli, []propRef{{4, 23}, {4, 25}, {15, 3}})
+	vals, err := getProperties(e.ctx, e.cli, []propRef{{4, 23}})
 	if err != nil {
 		return err
 	}
@@ -455,12 +447,9 @@ func packedWrite(e *cmdEnv, change func(lifting bool, mode, self, water *int) er
 	if !ok {
 		return &deviceError{Code: -1, Message: "the cleaning mode cannot be read"}
 	}
-	// The layout: the table, else a valid reading now, else the last one; if
-	// there is none the write is refused instead of guessing.
-	vals[vLiftTable] = e.vals[vLiftTable]
-	vals[vLift] = e.vals[vLift]
-	derive(vals)
-	lifting, known := liftingOf(vals)
+	// The layout was decided by the detection; if it was not, the write is
+	// refused instead of guessing.
+	lifting, known := liftingOf(e.vals)
 	if !known {
 		return pluginsdk.Errorf("unavailable_now", "the layout of the cleaning mode is not known yet (the base did not answer)")
 	}
@@ -837,7 +826,7 @@ var catalog = []catEntry{
 			})
 		// Without a lifting mop the base has no "sweeping" and no "mopping after
 		// sweeping" to offer (Tasshack raises "unavailable" for them).
-		if b.lifting {
+		if b.lifting || !b.liftKnown { // (unknown: every write is refused until it is known)
 			return sp
 		}
 		return limitOptions(sp, []string{"mopping", "sweeping_and_mopping"})
