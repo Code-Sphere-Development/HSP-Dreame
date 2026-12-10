@@ -92,7 +92,7 @@ func (r *runner) pokeSoon() {
 	time.AfterFunc(2*time.Second, r.poke)
 }
 
-func (r *runner) selectOption(ctx context.Context, cli *client, spec capSpec, name string, args map[string]any,
+func (r *runner) selectOption(ctx context.Context, cli link, spec capSpec, name string, args map[string]any,
 	p *propRef, options []string, offset int) error {
 	if name != "select_option" {
 		return pluginsdk.Errorf("invalid_args", "unknown command %q", name)
@@ -118,7 +118,7 @@ func (r *runner) selectOption(ctx context.Context, cli *client, spec capSpec, na
 	return nil
 }
 
-func (r *runner) setDND(ctx context.Context, cli *client, spec capSpec, name string, p *propRef) error {
+func (r *runner) setDND(ctx context.Context, cli link, spec capSpec, name string, p *propRef) error {
 	if p == nil {
 		return unsupported("do not disturb")
 	}

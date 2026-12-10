@@ -483,7 +483,7 @@ func TestCommandErrorsAreMappedForTheCore(t *testing.T) {
 	r.f.dropNext = 100
 	r.f.mu.Unlock()
 	r.h.timeout = 60 * time.Millisecond
-	r.h.runner().cli.timeout = 60 * time.Millisecond
+	r.h.runner().cli.(*client).timeout = 60 * time.Millisecond
 	if err := r.command("vacuum", "start", nil); !errors.Is(err, pluginsdk.ErrUnavailable) {
 		t.Errorf("no answer: %v", err)
 	}
@@ -878,8 +878,8 @@ func TestTokenNeverReachesLogsStatesOrDevice(t *testing.T) {
 	r.f.dropNext = 100
 	r.f.mu.Unlock()
 	r.h.attempts = 1
-	r.h.runner().cli.attempts = 1
-	r.h.runner().cli.timeout = 50 * time.Millisecond
+	r.h.runner().cli.(*client).attempts = 1
+	r.h.runner().cli.(*client).timeout = 50 * time.Millisecond
 	r.round()
 	r.round()
 

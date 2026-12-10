@@ -25,6 +25,11 @@ const (
 type cloudSession struct {
 	expires time.Time
 	devices map[string]cloudDevice // by DID
+
+	// A Dreamehome login: the signed-in account (kept in memory until a
+	// vacuum is added, then adopted and stored) and the account's vacuums.
+	acct   *dreameAccount
+	dreame map[string]dreameDevice // by cloud DID
 }
 
 // Action serves the admin actions of plugin.yaml. No result contains a
@@ -91,9 +96,10 @@ func (h *handler) list() map[string]any {
 	h.mu.Unlock()
 
 	var items []map[string]any
+	acct := h.account()
 	describe := func(r *runner, did, name, host, model, source string) map[string]any {
 		it := map[string]any{"did": did, "name": name, "host": host, "model": model, "source": source,
-			"token_set": true, "online": nil}
+			"kind": sourceLocal, "token_set": true, "online": nil}
 		if r != nil {
 			st := r.status()
 			it["host"] = r.host()
@@ -114,6 +120,11 @@ func (h *handler) list() map[string]any {
 	}
 	for _, e := range entries {
 		it := describe(slots[e.DID], e.DID, e.Name, e.Host, e.Model, "ui")
+		if e.cloud() {
+			it["kind"], it["token_set"] = sourceDreamehome, false
+			it["account_ok"] = acct != nil && !acct.needsLogin()
+			it["needs_login"] = !it["account_ok"].(bool)
+		}
 		if slots[e.DID] == nil {
 			it["shadowed"] = true
 		}
@@ -168,10 +179,27 @@ func (h *handler) actionRemove(payload json.RawMessage) (json.RawMessage, error)
 		return nil, pluginsdk.Errorf("storage_error", "the vacuum could not be removed")
 	}
 	h.rebuildLocked()
+	if old[idx].cloud() {
+		h.dropAccountIfUnusedLocked()
+	}
 	if err := h.out.RemoveDevice(p.DID); err != nil {
 		h.out.Logf("warn", "removing the device failed: %v", err)
 	}
 	return json.RawMessage(`{}`), nil
+}
+
+// dropAccountIfUnusedLocked forgets the Dreamehome sign-in (the refresh token
+// included) once no Dreamehome vacuum is left. h.mu is held.
+func (h *handler) dropAccountIfUnusedLocked() {
+	for _, e := range h.entries {
+		if e.cloud() {
+			return
+		}
+	}
+	h.acct.Store(nil)
+	if err := (accountStore{h.dataDir}).remove(); err != nil {
+		h.out.Logf("warn", "removing the saved Dreamehome sign-in failed: %v", err)
+	}
 }
 
 // upsert stores a vacuum (replacing one with the same ID) and starts it.
@@ -287,13 +315,26 @@ func (h *handler) actionDiscover(ctx context.Context) (json.RawMessage, error) {
 	return json.Marshal(out)
 }
 
-// cloudError maps a failure of the Xiaomi cloud calls to a plugin error whose
-// text is safe to show (no URL, answer content, token or account name).
+// cloudError maps a failure of the cloud calls (Xiaomi or Dreamehome) to a
+// plugin error whose text is safe to show (no URL, answer content, token or
+// account name). The text ends in a parenthesis with the step and the kind of
+// the failure; the page shows that part.
 func cloudError(err error) error {
 	var ue *unexpectedError
+	var un *unreachableError
+	var lf *loginFailedError
 	switch {
+	case errors.Is(err, errReauth):
+		return pluginsdk.Errorf("login_failed", "login expired")
+	case errors.As(err, &lf):
+		if lf.Detail != "" {
+			return pluginsdk.Errorf("login_failed", "login failed (%s)", lf.Detail)
+		}
+		return pluginsdk.Errorf("login_failed", "login failed")
+	case errors.As(err, &un):
+		return pluginsdk.Errorf("cloud_unreachable", "the cloud could not be reached (%s)", un.detail())
 	case errors.Is(err, errUnreachable):
-		return pluginsdk.Errorf("cloud_unreachable", "the Xiaomi cloud could not be reached (network or timeout)")
+		return pluginsdk.Errorf("cloud_unreachable", "the cloud could not be reached")
 	case errors.As(err, &ue):
 		return pluginsdk.Errorf("cloud_unexpected", "%s", ue.Error())
 	}
@@ -312,9 +353,16 @@ func (h *handler) xm() *xiaomiClient {
 // included) in memory under a session ID. The password is used for the login
 // and dropped: not stored, not logged, not returned.
 func (h *handler) actionCloudLogin(ctx context.Context, payload json.RawMessage) (json.RawMessage, error) {
-	var p struct{ Username, Password, Region string }
+	var p struct{ Username, Password, Region, Provider string }
 	if json.Unmarshal(payload, &p) != nil || strings.TrimSpace(p.Username) == "" || p.Password == "" {
 		return nil, pluginsdk.Errorf("invalid_args", "username and password are required")
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Provider)) {
+	case "", "xiaomi":
+	case sourceDreamehome:
+		return h.dreameLogin(ctx, strings.TrimSpace(p.Username), p.Password, strings.ToLower(strings.TrimSpace(p.Region)))
+	default:
+		return nil, pluginsdk.Errorf("invalid_args", "unknown provider")
 	}
 	region := strings.ToLower(strings.TrimSpace(p.Region))
 	if region == "" {
@@ -332,8 +380,6 @@ func (h *handler) actionCloudLogin(ctx context.Context, payload json.RawMessage)
 	switch {
 	case errors.As(err, &vr):
 		return json.Marshal(map[string]any{"status": "verification_required", "url": vr.URL})
-	case errors.Is(err, errLoginFailed):
-		return nil, pluginsdk.Errorf("login_failed", "the account name or password was not accepted")
 	case err != nil:
 		return nil, cloudError(err)
 	}
@@ -410,6 +456,10 @@ func (h *handler) actionAddCloud(ctx context.Context, payload json.RawMessage) (
 	var d cloudDevice
 	var ok bool
 	if s != nil && time.Now().Before(s.expires) {
+		if s.acct != nil {
+			h.mu.Unlock()
+			return h.dreameAdd(s, p.DID, p.Name)
+		}
 		d, ok = s.devices[p.DID]
 	}
 	h.mu.Unlock()

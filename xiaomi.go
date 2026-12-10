@@ -31,10 +31,22 @@ var xiaomiRegions = map[string]string{"cn": "", "de": "de.", "us": "us.", "sg": 
 
 var (
 	errLoginFailed = errors.New("login failed")
-	// errUnreachable: network error, read error, timeout or HTTP 5xx. It
-	// never carries the URL, query or body (they could contain tokens).
-	errUnreachable = errors.New("the Xiaomi cloud cannot be reached")
+	// errUnreachable: network error, read error, timeout or HTTP 5xx. It is
+	// what errors.Is matches an *unreachableError against; the error itself
+	// carries the step and the kind of the failure, never the URL, query or
+	// body (they could contain tokens).
+	errUnreachable = errors.New("the cloud cannot be reached")
 )
+
+// loginFailedError: the account service did not accept the credentials.
+// Detail is a short safe text for the page: Xiaomi's "code" of step 2 ("code
+// 70016") or, for the Dreame cloud, the HTTP status ("HTTP 401"); empty if
+// there is none. Nothing of the answer itself is kept.
+type loginFailedError struct{ Detail string }
+
+func (e *loginFailedError) Error() string { return "login failed" }
+
+func (e *loginFailedError) Is(target error) bool { return target == errLoginFailed }
 
 // unexpectedError: the cloud answered, but not as the protocol says. Step 1 =
 // serviceLogin (_sign), 2 = serviceLoginAuth2, 3 = location (serviceToken
@@ -224,16 +236,17 @@ func stripStart(b []byte) []byte {
 func (x *xiaomiClient) do(req *http.Request) (*http.Response, []byte, error) {
 	resp, err := x.http.Do(req)
 	if err != nil {
-		// net/http errors carry the URL (and with it possibly tokens): drop them.
-		return nil, nil, errUnreachable
+		// net/http errors carry the URL (and with it possibly tokens): keep
+		// only the kind.
+		return nil, nil, &unreachableError{Kind: netKind(err)}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, nil, errUnreachable
+		return nil, nil, &unreachableError{Kind: netKind(err)}
 	}
 	if resp.StatusCode >= 500 {
-		return nil, nil, errUnreachable
+		return nil, nil, &unreachableError{Kind: fmt.Sprintf("http %d", resp.StatusCode)}
 	}
 	return resp, body, nil
 }
@@ -280,7 +293,7 @@ func (x *xiaomiClient) loginOnce(ctx context.Context, user, password string) (se
 		return req
 	})
 	if err != nil {
-		return s, 1, err
+		return s, 1, withStep(err, 1)
 	}
 	var step1 struct {
 		Sign string `json:"_sign"`
@@ -301,7 +314,7 @@ func (x *xiaomiClient) loginOnce(ctx context.Context, user, password string) (se
 	req.Header.Set("User-Agent", fmt.Sprintf(userAgent, deviceID))
 	resp, body, err = x.do(req)
 	if err != nil {
-		return s, 2, err
+		return s, 2, withStep(err, 2)
 	}
 	var step2 struct {
 		Code            int         `json:"code"`
@@ -328,7 +341,11 @@ func (x *xiaomiClient) loginOnce(ctx context.Context, user, password string) (se
 		return s, 2, &verificationRequired{}
 	}
 	if len(step2.SSecurity) < 4 || step2.Location == "" {
-		return s, 2, errLoginFailed
+		lf := &loginFailedError{}
+		if step2.Code != 0 {
+			lf.Detail = fmt.Sprintf("code %d", step2.Code)
+		}
+		return s, 2, lf
 	}
 	s.ssecurity, s.userID = step2.SSecurity, step2.UserID.String()
 	loc, err := url.Parse(step2.Location)
@@ -344,7 +361,7 @@ func (x *xiaomiClient) loginOnce(ctx context.Context, user, password string) (se
 		return req
 	})
 	if err != nil {
-		return s, 3, err
+		return s, 3, withStep(err, 3)
 	}
 	for _, c := range resp.Cookies() {
 		if c.Name == "serviceToken" {
@@ -381,7 +398,7 @@ func (x *xiaomiClient) devices(ctx context.Context, region string, s session) ([
 		s.userID, s.serviceToken, s.serviceToken))
 	resp, body, err := x.do(req)
 	if err != nil {
-		return nil, err
+		return nil, withStep(err, 4)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &unexpectedError{Step: 4, Status: resp.StatusCode}

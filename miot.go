@@ -17,6 +17,13 @@ type propRef struct{ siid, piid int }
 
 func (p propRef) did() string { return fmt.Sprintf("p%d.%d", p.siid, p.piid) }
 
+// parsePropLabel reads the "p<siid>.<piid>" label of propRef.did.
+func parsePropLabel(s string) (propRef, bool) {
+	var p propRef
+	n, err := fmt.Sscanf(s, "p%d.%d", &p.siid, &p.piid)
+	return p, err == nil && n == 2
+}
+
 // actRef addresses a MIoT action.
 type actRef struct{ siid, aiid int }
 
@@ -56,10 +63,11 @@ func getProperties(ctx context.Context, r rpc, refs []propRef) (map[propRef]prop
 			return nil, err
 		}
 		var res []struct {
-			SIID  int `json:"siid"`
-			PIID  int `json:"piid"`
-			Code  int `json:"code"`
-			Value any `json:"value"`
+			DID   flexString `json:"did"`
+			SIID  int        `json:"siid"`
+			PIID  int        `json:"piid"`
+			Code  int        `json:"code"`
+			Value any        `json:"value"`
 		}
 		if err := json.Unmarshal(raw, &res); err != nil {
 			return nil, errors.New("get_properties: unexpected answer")
@@ -69,7 +77,15 @@ func getProperties(ctx context.Context, r rpc, refs []propRef) (map[propRef]prop
 			if e.Code == 0 {
 				v.value = e.Value
 			}
-			out[propRef{e.SIID, e.PIID}] = v
+			ref := propRef{e.SIID, e.PIID}
+			if ref == (propRef{}) {
+				// An answer without siid/piid (the cloud may leave them out): the
+				// label sent as "did" says which property it is.
+				if p, ok := parsePropLabel(string(e.DID)); ok {
+					ref = p
+				}
+			}
+			out[ref] = v
 		}
 	}
 	return out, nil

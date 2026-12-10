@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,17 +38,27 @@ type sink interface {
 // purpose; this is the net below.
 type guardedSink struct {
 	sink
-	secrets []string // forms of the token to remove
+	secrets []string        // forms of the token to remove
+	dynamic func() []string // more secrets that change over time (the tokens of a cloud account); may be nil
 }
 
 func newGuardedSink(s sink, t token) *guardedSink {
+	if t == (token{}) { // a cloud vacuum has no device token
+		return &guardedSink{sink: s}
+	}
 	h := hex.EncodeToString(t[:])
 	return &guardedSink{sink: s, secrets: []string{h, strings.ToUpper(h)}}
 }
 
 func (g *guardedSink) clean(s string) string {
-	for _, sec := range g.secrets {
-		s = strings.ReplaceAll(s, sec, "[token]")
+	secrets := g.secrets
+	if g.dynamic != nil {
+		secrets = append(append([]string{}, secrets...), g.dynamic()...)
+	}
+	for _, sec := range secrets {
+		if sec != "" {
+			s = strings.ReplaceAll(s, sec, "[token]")
+		}
 	}
 	return s
 }
@@ -79,13 +88,15 @@ type runner struct {
 	cfg      config
 	locale   string
 	out      *guardedSink
-	mk       func(host string) *client                            // makes a fresh client (new session) for an address
+	mk       func(host string) link                               // makes a fresh link (new session) for an address
 	wantID   uint32                                               // the device ID this runner serves (0: whichever answers, the legacy config)
 	find     func(ctx context.Context, did uint32) (string, bool) // looks a device up by ID on the network (hello broadcast)
 	moved    func(did uint32, host string)                        // tells where a device now lives
 	lastFind time.Time
-	cli      *client
-	prevID   string // device reported before a configuration change; removed if another vacuum answers now
+	cli      link
+	prevID   string
+	hintExt  string // cloud vacuums: the external ID and model stored with the vacuum, to report it unavailable even if the cloud cannot be asked
+	hintMod  string // device reported before a configuration change; removed if another vacuum answers now
 
 	refresh chan struct{} // asks the loop to poll now
 
@@ -104,7 +115,7 @@ type runner struct {
 	lastOK    time.Time
 }
 
-func newRunner(cfg config, wantID uint32, locale string, out sink, mk func(host string) *client, prevID string) *runner {
+func newRunner(cfg config, wantID uint32, locale string, out sink, mk func(host string) link, prevID string) *runner {
 	return &runner{cfg: cfg, wantID: wantID, locale: locale, out: newGuardedSink(out, cfg.Token), mk: mk, cli: mk(cfg.Host), prevID: prevID,
 		refresh: make(chan struct{}, 1), sent: map[string]string{}}
 }
@@ -124,7 +135,11 @@ func (r *runner) poke() {
 func classify(err error) (kind, reason string) {
 	var de *deviceError
 	switch {
-	case errors.Is(err, errTimeout):
+	case errors.Is(err, errReauth):
+		return "auth", "reauth_required"
+	case errors.Is(err, errDeviceGone):
+		return "device_gone", "device_not_found"
+	case errors.Is(err, errTimeout), errors.Is(err, errUnreachable):
 		return "unreachable", pluginsdk.ReasonNoResponse
 	case errors.Is(err, errDeviceChanged):
 		return "device_changed", "device_changed"
@@ -134,23 +149,33 @@ func classify(err error) (kind, reason string) {
 	return "error", pluginsdk.ReasonNoResponse
 }
 
-// connect learns the device: handshake (ID), model and firmware from
-// miIO.info; it picks the model's mapping and reports the device.
+// connect learns the device (locally: handshake for the ID, miIO.info for
+// model and firmware; over the cloud: the account's device list), picks the
+// model's mapping and reports the device.
 func (r *runner) connect(ctx context.Context) error {
-	info, err := getInfo(ctx, r.cli)
+	info, ext, err := r.cli.identify(ctx)
 	if err != nil {
+		if errors.Is(err, errReauth) && r.hintMod != "" {
+			// The cloud cannot be asked, but the vacuum is known from an earlier
+			// run: report its functions (as unavailable, by the caller) so the
+			// core does not keep showing old values.
+			_ = r.announce(deviceInfo{Model: r.hintMod}, r.hintExt, false)
+		}
 		return err
 	}
-	id := r.cli.DeviceID()
-	if id == 0 {
-		return errors.New("the device sent no device ID")
-	}
+	return r.announce(info, ext, true)
+}
+
+// announce reports the device with the functions of its model; connected says
+// whether the device was actually reached (false: only known from the store).
+func (r *runner) announce(info deviceInfo, ext string, connected bool) error {
 	prof := profileFor(info.Model)
-	ext := strconv.FormatUint(uint64(id), 10)
 	specs := prof.specs(r.locale, info)
 
-	dev := pluginsdk.Device{ExternalID: ext, Name: r.cfg.Name, Manufacturer: "Dreame", Model: info.Model,
-		Identifiers: []pluginsdk.Identifier{{Kind: "ip", Value: r.cfg.Host}}}
+	dev := pluginsdk.Device{ExternalID: ext, Name: r.cfg.Name, Manufacturer: "Dreame", Model: info.Model}
+	if r.cfg.Host != "" {
+		dev.Identifiers = append(dev.Identifiers, pluginsdk.Identifier{Kind: "ip", Value: r.cfg.Host})
+	}
 	if mac := strings.ToLower(strings.TrimSpace(info.MAC)); mac != "" {
 		dev.Identifiers = append(dev.Identifiers, pluginsdk.Identifier{Kind: "mac", Value: mac})
 	}
@@ -172,10 +197,10 @@ func (r *runner) connect(ctx context.Context) error {
 	}
 	r.prevID = ""
 	r.mu.Lock()
-	r.connected, r.extID, r.prof, r.rf, r.info = true, ext, prof, prof.refs(), info
+	r.connected, r.extID, r.prof, r.rf, r.info = connected, ext, prof, prof.refs(), info
 	r.specs, r.order, r.sent = byID, order, map[string]string{}
 	r.mu.Unlock()
-	if !prof.known {
+	if connected && !prof.known {
 		r.out.Logf("info", "model %q is not in the mapping table: only the basic functions are offered", info.Model)
 	}
 	return nil
@@ -197,6 +222,9 @@ func (r *runner) round(ctx context.Context) {
 		r.mu.Unlock()
 		_, reason := classify(err)
 		switch {
+		case errors.Is(err, errReauth):
+			// The cloud sign-in is gone: nothing but a new login helps, so do not wait for a second failure.
+			r.markUnavailable(reason)
 		case r.wantID != 0 && (errors.Is(err, errDeviceChanged) || (fails >= failuresBeforeUnavailable && unreachableKind(err))):
 			// A vacuum added by ID: its address may have changed (DHCP), or
 			// another device has it now. Look it up by ID.

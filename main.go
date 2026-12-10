@@ -1,6 +1,8 @@
-// Command plugin-dreame brings a Dreame robot vacuum into HomeSphere over the
-// local network: the miIO protocol (UDP port 54321) with the MIoT properties
-// and actions of the model. It does not use the Xiaomi or Dreame cloud.
+// Command plugin-dreame brings a Dreame robot vacuum into HomeSphere: over the
+// local network (the miIO protocol, UDP port 54321) or, for a vacuum set up in
+// the Dreame app, through the Dreamehome cloud. Both carry the MIoT properties
+// and actions of the model. The Xiaomi (Mi Home) cloud is only used to read
+// the address and token of a vacuum for the local way.
 package main
 
 import (
@@ -11,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Code-Sphere-Development/HomeSphere/sdk/go/pluginsdk"
@@ -19,10 +22,11 @@ import (
 // slot is a running vacuum: its runner and the configuration it was
 // started with.
 type slot struct {
-	r    *runner
-	cfg  config
-	want uint32 // device ID (0 for the single device of the plugin configuration)
-	stop context.CancelFunc
+	r        *runner
+	cfg      config
+	want     uint32 // device ID (0 for the single device of the plugin configuration)
+	cloudDID string // Dreamehome vacuums: the cloud device ID
+	stop     context.CancelFunc
 }
 
 const legacyKey = "legacy" // the slot of the flat configuration fields
@@ -39,6 +43,7 @@ type handler struct {
 	dataDir     string
 	cloud       map[string]*cloudSession
 	pendingPrev string
+	acct        atomic.Pointer[dreameAccount] // the signed-in Dreamehome account (nil: none); atomic so the output guard can read it while h.mu is held
 
 	// Seams (zero values select the real ones).
 	port      int            // UDP port instead of 54321
@@ -50,6 +55,7 @@ type handler struct {
 	targets   func() []*net.UDPAddr
 	scanWait  time.Duration
 	xiaomi    *xiaomiClient
+	dreame    *dreameCloud // the Dreamehome cloud transport (nil: the real one)
 }
 
 func main() { pluginsdk.Run("dreame", &handler{}) }
@@ -77,6 +83,12 @@ func (h *handler) start(ctx context.Context, out sink, raw json.RawMessage) erro
 		out.Logf("warn", "Dreame plugin: the saved vacuums cannot be read: %v", err)
 	}
 	h.entries = entries
+	h.acct.Store(nil)
+	if st, ok, err := (accountStore{h.dataDir}).load(); err != nil {
+		out.Logf("warn", "Dreame plugin: the saved Dreamehome sign-in cannot be read: %v", err)
+	} else if ok {
+		h.acct.Store(h.newAccount(st))
+	}
 	h.mu.Unlock()
 	cfg, err := parseConfig(raw)
 	if err != nil {
@@ -125,8 +137,10 @@ func (h *handler) clientFactory(cfg config, want uint32) func(host string) *clie
 }
 
 type wanted struct {
-	cfg  config
-	want uint32
+	cfg      config
+	want     uint32
+	cloudDID string // Dreamehome vacuums: the cloud device ID (cfg has no host and token then)
+	model    string // Dreamehome vacuums: the stored model
 }
 
 // desiredLocked is what should run: the legacy device and the stored
@@ -142,6 +156,10 @@ func (h *handler) desiredLocked() map[string]wanted {
 		}
 	}
 	for _, e := range h.entries {
+		if e.cloud() {
+			out[e.DID] = wanted{cfg: config{Name: e.Name, PollSeconds: max(h.poll, int(cloudMinPoll/time.Second))}, cloudDID: e.CloudDID, model: e.Model}
+			continue
+		}
 		if h.legacy != nil && (e.Host == h.legacy.Host || (legacyDID != "" && e.DID == legacyDID)) {
 			continue
 		}
@@ -161,7 +179,7 @@ func (h *handler) rebuildLocked() {
 	want := h.desiredLocked()
 	for k, s := range h.slots {
 		w, ok := want[k]
-		if ok && w.cfg == s.cfg && w.want == s.want {
+		if ok && w.cfg == s.cfg && w.want == s.want && w.cloudDID == s.cloudDID {
 			continue
 		}
 		s.stop()
@@ -192,10 +210,24 @@ func (h *handler) startLocked(key string, w wanted) {
 	if key == legacyKey {
 		prev, h.pendingPrev = h.pendingPrev, ""
 	}
-	r := newRunner(w.cfg, w.want, h.locale, h.out, h.clientFactory(w.cfg, w.want), prev)
-	r.find = h.findByID
-	r.moved = h.deviceMoved
-	sl := &slot{r: r, cfg: w.cfg, want: w.want, stop: func() {}}
+	var r *runner
+	if w.cloudDID != "" {
+		l := newCloudLink(h.account, w.cloudDID)
+		r = newRunner(w.cfg, 0, h.locale, h.out, func(string) link { return l }, prev)
+		r.out.dynamic = func() []string {
+			if a := h.account(); a != nil {
+				return a.secrets()
+			}
+			return nil
+		}
+		r.hintExt, r.hintMod = cloudPrefix+w.cloudDID, w.model
+	} else {
+		mk := h.clientFactory(w.cfg, w.want)
+		r = newRunner(w.cfg, w.want, h.locale, h.out, func(host string) link { return mk(host) }, prev)
+		r.find = h.findByID
+		r.moved = h.deviceMoved
+	}
+	sl := &slot{r: r, cfg: w.cfg, want: w.want, cloudDID: w.cloudDID, stop: func() {}}
 	h.slots[key] = sl
 	if h.manual {
 		return
@@ -208,6 +240,22 @@ func (h *handler) startLocked(key string, w wanted) {
 	}
 	go r.run(rctx, every)
 }
+
+// newAccount makes the Dreamehome account of a stored state; it persists
+// itself into the data directory whenever the tokens change.
+func (h *handler) newAccount(st dreameState) *dreameAccount {
+	c := h.dreame
+	if c == nil {
+		c = newDreameCloud()
+	}
+	a := newDreameAccount(c, st)
+	dir := h.dataDir
+	a.save = func(s dreameState) error { return (accountStore{dir}).save(s) }
+	return a
+}
+
+// account is the current Dreamehome account (nil if none is signed in).
+func (h *handler) account() *dreameAccount { return h.acct.Load() }
 
 // findByID is the runners' way to look a vacuum up on the network.
 func (h *handler) findByID(ctx context.Context, did uint32) (string, bool) {
