@@ -391,8 +391,14 @@ func TestSpecialTypesAndDiagnostics(t *testing.T) {
 	v := newVacRig(t, newFakeLink("dreame.vacuum.r2469x", r2469xProps()), "en")
 	v.round()
 	d := v.out.device()
-	if c := capByKey(t, d, "dnd_start"); c.Type != "text" || c.Attributes["pattern"] == "" {
+	if c := capByKey(t, d, "dnd_start"); c.Type != "text" || c.Attributes["pattern"] == "" || c.DisplayHint != "time" {
 		t.Errorf("dnd_start %+v", c)
+	}
+	// The vacuum's state identifiers come with their texts (washing_paused …).
+	if c := capByKey(t, d, "vacuum"); c.Attributes["value_labels"] == nil {
+		t.Errorf("vacuum without value_labels: %+v", c)
+	} else if l, ok := c.Attributes["value_labels"].(map[string]string); !ok || l["washing_paused"] == "" || l["unknown"] == "" {
+		t.Errorf("vacuum value_labels %+v", c.Attributes["value_labels"])
 	}
 	if c := capByKey(t, d, "volume"); c.Type != pluginsdk.TypeNumber || c.Attributes["max"] != 100.0 {
 		t.Errorf("volume %+v", c)

@@ -275,7 +275,8 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 	// The vacuum: its state key carries the identifier; the commands are
 	// those of the core's vacuum type.
 	add(capSpec{
-		cap: pluginsdk.Capability{Key: "vacuum", Type: pluginsdk.TypeVacuum},
+		cap: pluginsdk.Capability{Key: "vacuum", Type: pluginsdk.TypeVacuum,
+			Attributes: map[string]any{"value_labels": stateLabels(locale)}},
 		state: func(v values) (map[string]any, bool) {
 			c, ok := codeOf(v, r.state)
 			if !ok {

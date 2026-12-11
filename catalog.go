@@ -505,7 +505,7 @@ func numberSpec(key, unit string, min, max, step float64, need []propRef, slow b
 
 func textSpec(key string, need []propRef, ref propRef, avail func(v values) bool, write func(e *cmdEnv, s string) error) *capSpec {
 	return &capSpec{
-		cap: pluginsdk.Capability{Key: key, Type: typeText, ConfirmsState: true,
+		cap: pluginsdk.Capability{Key: key, Type: typeText, DisplayHint: "time", ConfirmsState: true,
 			Attributes: map[string]any{"min_length": 5, "max_length": 5, "pattern": timePattern.String()}},
 		need: need, slow: true,
 		state: func(v values) (map[string]any, bool) {
@@ -986,7 +986,7 @@ var catalog = []catEntry{
 			})
 	}},
 
-	// Times (a text "HH:MM"; the SDK has no time type).
+	// Times (a text "HH:MM" with the display hint "time": the core shows a time picker).
 	{"dnd_start", "Nicht stören Beginn", "Do not disturb start", dndTime("dnd_start", vDndStart, true)},
 	{"dnd_end", "Nicht stören Ende", "Do not disturb end", dndTime("dnd_end", vDndEnd, false)},
 	{"off_peak_charging_start", "Nebentarif Beginn", "Off-peak charging start", offPeakTime("off_peak_charging_start", vOffStart, true)},
