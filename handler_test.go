@@ -163,7 +163,7 @@ func TestFirstRoundReportsDeviceAndStates(t *testing.T) {
 	checks := map[string]map[string]any{
 		"vacuum":          {"state": "charging", "code": 6.0},
 		"state":           {"value": "charging", "code": 6.0},
-		"error":           {"value": "no_error", "code": 0.0, "raw_code": 0.0},
+		"error":           {"value": "no_error", "code": 0.0, "raw_code": 0.0, "problem": false},
 		"battery":         {"value": 87.0},
 		"charging":        {"on": true},
 		"suction":         {"option": "standard"},

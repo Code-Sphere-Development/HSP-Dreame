@@ -309,7 +309,8 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 			return nil, false
 		}
 		code := effectiveError(v, raw, rules)
-		return map[string]any{"value": errorID(code), "code": code, "raw_code": raw}, true
+		// problem: the core marks the value as a problem (sdk doc.go).
+		return map[string]any{"value": errorID(code), "code": code, "raw_code": raw, "problem": code != 0}, true
 	})
 	errSpec.need = errNeed
 	add(errSpec)
@@ -385,6 +386,17 @@ func (p profile) specsFor(locale string, info deviceInfo, pr *probeResult) []cap
 	}
 	for i := range out {
 		out[i].cap.Name = capName(locale, out[i].cap.Key)
+		if g := groupOf(locale, out[i].cap.Key); g != "" || featured[out[i].cap.Key] {
+			if out[i].cap.Attributes == nil {
+				out[i].cap.Attributes = map[string]any{}
+			}
+			if g != "" {
+				out[i].cap.Attributes["group"] = g
+			}
+			if featured[out[i].cap.Key] {
+				out[i].cap.Attributes["featured"] = true
+			}
+		}
 		if out[i].cap.Type == pluginsdk.TypeSensor && reportOnChange[out[i].cap.Key] {
 			if out[i].cap.Attributes == nil {
 				out[i].cap.Attributes = map[string]any{}

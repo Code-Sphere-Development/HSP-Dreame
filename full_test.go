@@ -306,7 +306,7 @@ func TestR2469xStatesFollowTheDevice(t *testing.T) {
 		"cleangenius":              {"option": "deep_cleaning"},
 		"auto_empty_mode":          {"option": "standard"},
 		"self_clean_area":          {"value": 20.0},
-		"error":                    {"value": "no_error", "code": 0.0, "raw_code": 0.0},
+		"error":                    {"value": "no_error", "code": 0.0, "raw_code": 0.0, "problem": false},
 	}
 	// CleanGenius is on (deep cleaning): Tasshack locks these, and Home Assistant
 	// shows them as unavailable for this device, too.
@@ -473,7 +473,7 @@ func TestErrorNormalisationLikeTasshack(t *testing.T) {
 	for code, id := range map[float64]string{84: "check_mop_install", 85: "dirty_water_tank_full"} {
 		f.set(propRef{2, 2}, code)
 		v.round()
-		if st := v.state("error"); st.reported["value"] != id || st.reported["raw_code"] != code {
+		if st := v.state("error"); st.reported["value"] != id || st.reported["raw_code"] != code || st.reported["problem"] != true {
 			t.Errorf("%v: %+v, want %s", code, st, id)
 		}
 	}
@@ -2051,5 +2051,46 @@ func TestActionInputsReachTheLink(t *testing.T) {
 	b, _ := json.Marshal(got["in"])
 	if got["siid"] != 4 || got["aiid"] != 4 || string(b) != `[{"piid":10,"value":"2,1"}]` {
 		t.Errorf("params %v", got)
+	}
+}
+
+// Every capability of a fully equipped device has a group (except the vacuum,
+// the core's main function); the error and charging are featured.
+func TestEveryCapabilityHasAGroup(t *testing.T) {
+	v := newVacRig(t, newFakeLink("dreame.vacuum.r2469x", r2469xProps()), "de")
+	v.round()
+	d := v.out.device()
+	for _, c := range d.Capabilities {
+		g, _ := c.Attributes["group"].(string)
+		if c.Key == "vacuum" {
+			if g != "" {
+				t.Errorf("vacuum has group %q", g)
+			}
+			continue
+		}
+		if g == "" {
+			t.Errorf("%s has no group", c.Key)
+		}
+	}
+	if c := capByKey(t, d, "dnd_start"); c.Attributes["group"] != "Zeitpläne & Gerät" {
+		t.Errorf("dnd_start group %v", c.Attributes["group"])
+	}
+	for _, k := range []string{"error", "charging"} {
+		if c := capByKey(t, d, k); c.Attributes["featured"] != true {
+			t.Errorf("%s not featured", k)
+		}
+	}
+	if c := capByKey(t, d, "volume"); c.Attributes["featured"] != nil {
+		t.Errorf("volume featured")
+	}
+}
+
+// Every key with a name has a group: a new capability must not end up in the
+// core's fallback groups unnoticed.
+func TestGroupsCoverAllNames(t *testing.T) {
+	for k := range capNames {
+		if _, ok := capGroups[k]; !ok && k != "vacuum" {
+			t.Errorf("%s has no group", k)
+		}
 	}
 }
