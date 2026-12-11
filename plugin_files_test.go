@@ -107,7 +107,7 @@ func TestManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := string(b)
-	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.4.1\n",
+	for _, want := range []string{"id: dreame\n", "name: {de: Dreame Saugroboter, en: Dreame Vacuum}", "version: 0.4.2\n",
 		"protocol: 1\n", "executable: plugin-dreame", "config_schema: schema.json", "translations: i18n"} {
 		if !strings.Contains(m, want) {
 			t.Errorf("plugin.yaml lacks %q", want)
